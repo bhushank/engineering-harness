@@ -1,0 +1,123 @@
+"""JSONL run transcripts: append-only, crash-tolerant, replayable.
+
+One line per fact:
+  kind=meta     -> how the run was configured
+  kind=message  -> every transcript append (what the model saw / returned)
+  kind=event    -> observability events in emission order
+  kind=result   -> terminal outcome (absent if the process was killed)
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, TextIO
+
+from harness.loop.types import Message
+
+
+@dataclass(slots=True)
+class TranscriptFile:
+    meta: dict[str, Any] = field(default_factory=dict)
+    messages: list[Message] = field(default_factory=list)
+    events: list[dict[str, Any]] = field(default_factory=list)
+    result: dict[str, Any] | None = None
+
+
+class Recorder:
+    """Writes lines as they happen so a Ctrl-C still leaves a readable file."""
+
+    def __init__(self, path: Path, *, run_id: str, task: str, model: str, system: str) -> None:
+        self.path = path
+        self._fh: TextIO = path.open("w", encoding="utf-8")
+        self._write(
+            {
+                "kind": "meta",
+                "run_id": run_id,
+                "task": task,
+                "model": model,
+                "system": system,
+                "started_at": time.time(),
+            }
+        )
+
+    def _write(self, obj: dict[str, Any]) -> None:
+        self._fh.write(json.dumps(obj, ensure_ascii=False) + "\n")
+        self._fh.flush()
+
+    def on_message(self, message: Message) -> None:
+        self._write({"kind": "message", "message": message.to_dict()})
+
+    def on_event(self, event: Any) -> None:
+        self._write({"kind": "event", "event": event.to_dict()})
+
+    def finish(self, result: Any) -> None:
+        self._write(
+            {
+                "kind": "result",
+                "result": {
+                    "run_id": result.run_id,
+                    "answer": result.answer,
+                    "reason": result.reason,
+                    "steps": result.steps,
+                    "input_tokens": result.input_tokens,
+                    "output_tokens": result.output_tokens,
+                    "elapsed_ms": result.elapsed_ms,
+                    "error": result.error,
+                },
+            }
+        )
+        self.close()
+
+    def close(self) -> None:
+        if not self._fh.closed:
+            self._fh.close()
+
+
+def read_transcript(path: Path) -> TranscriptFile:
+    tf = TranscriptFile()
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue  # tolerate a partially written final line
+        kind = obj.get("kind")
+        if kind == "meta":
+            tf.meta = obj
+        elif kind == "message":
+            tf.messages.append(Message.from_dict(obj["message"]))
+        elif kind == "event":
+            tf.events.append(obj["event"])
+        elif kind == "result":
+            tf.result = obj["result"]
+    return tf
+
+
+def render_replay(tf: TranscriptFile) -> str:
+    meta = tf.meta
+    lines = [
+        f"run {meta.get('run_id', '?')}  model={meta.get('model', '?')}",
+        f"task: {meta.get('task', '')}",
+        "",
+    ]
+    for message in tf.messages[1:]:
+        if message.role == "assistant":
+            if message.content:
+                lines.append(f"assistant: {message.content}")
+            for call in message.tool_calls:
+                lines.append(f"  -> {call.name} {call.raw_args}")
+        elif message.role == "tool":
+            mark = "[error] " if message.is_error else ""
+            lines.append(f"  <- {mark}{(message.content or '').strip()}")
+    lines.append("")
+    if tf.result:
+        lines.append(f"answer: {tf.result.get('answer')}")
+        lines.append(
+            "reason: {reason}  steps={steps}  tokens={input_tokens}/{output_tokens}  "
+            "elapsed={elapsed_ms}ms".format(**tf.result)
+        )
+    else:
+        lines.append("(no result line; run was interrupted)")
+    return "\n".join(lines)

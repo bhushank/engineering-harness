@@ -221,3 +221,12 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# uv (workspace-local caches)
+.uv-cache/
+.uv-python/
+
+# pytest workspace-local temp dirs
+pytest-tmp/
+.pytest-tmp/
+tmp-pytest/

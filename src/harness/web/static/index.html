@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>harness · step 1</title>
+<style>
+  :root {
+    --bg: #0f1217; --panel: #161b22; --border: #2b333d; --text: #d7dee8;
+    --muted: #8b98a8; --accent: #4ea1ff; --ok: #3fb950; --err: #f85149;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.5 "Segoe UI", system-ui, sans-serif;
+  }
+  main { max-width: 880px; margin: 0 auto; padding: 32px 20px 64px; }
+  header { display: flex; align-items: baseline; gap: 12px; margin-bottom: 20px; }
+  h1 { font-size: 20px; margin: 0; }
+  .sub { color: var(--muted); font-size: 13px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+  form { display: grid; gap: 10px; }
+  textarea {
+    width: 100%; min-height: 84px; resize: vertical; padding: 10px 12px;
+    background: #0b0e13; color: var(--text); border: 1px solid var(--border); border-radius: 8px;
+    font: inherit;
+  }
+  textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+  .row { display: flex; gap: 10px; align-items: center; }
+  button {
+    padding: 8px 18px; border-radius: 8px; border: 1px solid var(--border);
+    background: #212a35; color: #fff; font: inherit; cursor: pointer;
+  }
+  button.primary { background: #1f6feb; border-color: #1f6feb; }
+  button:disabled { opacity: .45; cursor: default; }
+  .status { margin-left: auto; color: var(--muted); font-size: 13px; }
+  #events { margin-top: 18px; display: grid; gap: 8px; }
+  .ev { border-left: 3px solid var(--border); padding: 6px 10px; background: #10151c; border-radius: 0 8px 8px 0; }
+  .ev .tag { font-size: 10px; letter-spacing: .12em; text-transform: uppercase; color: var(--muted); }
+  .ev.assistant { border-left-color: var(--accent); }
+  .ev.tool { border-left-color: #d29922; }
+  .ev.done { border-left-color: var(--ok); }
+  .ev.error, .ev.bad { border-left-color: var(--err); }
+  pre { margin: 4px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.45 Consolas, monospace; }
+  .answer { margin-top: 18px; padding: 14px 16px; border: 1px solid #2f4f3a; border-radius: 10px; background: #12211a; }
+  .answer.hidden { display: none; }
+  .hint { color: var(--muted); font-size: 12px; margin: 10px 0 0; }
+  a { color: var(--accent); }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>harness</h1>
+    <span class="sub">step 1 · one ReAct loop, native tool calling, budgeted</span>
+  </header>
+
+  <div class="card">
+    <form id="run-form">
+      <textarea id="task" placeholder="Ask something, e.g. What is 21 * 2? Then read notes.txt and count its words."></textarea>
+      <div class="row">
+        <button id="run" class="primary" type="submit">Run</button>
+        <button id="cancel" type="button" disabled>Cancel</button>
+        <span id="status" class="status">idle</span>
+      </div>
+      <p class="hint">The agent runs in the server process. Tool calls and model turns stream below via SSE.</p>
+    </form>
+  </div>
+
+  <div id="events"></div>
+  <div id="answer" class="answer hidden"><strong>Answer</strong><pre id="answer-text"></pre></div>
+</main>
+
+<script>
+const els = {
+  form: document.getElementById("run-form"),
+  task: document.getElementById("task"),
+  run: document.getElementById("run"),
+  cancel: document.getElementById("cancel"),
+  status: document.getElementById("status"),
+  events: document.getElementById("events"),
+  answer: document.getElementById("answer"),
+  answerText: document.getElementById("answer-text"),
+};
+let activeRun = null;
+let source = null;
+
+function setStatus(text, cls = "") {
+  els.status.textContent = text;
+  els.status.className = "status " + cls;
+}
+
+function addEvent(type, data) {
+  const div = document.createElement("div");
+  div.className = "ev";
+  const tag = document.createElement("div");
+  tag.className = "tag";
+  tag.textContent = type;
+  div.appendChild(tag);
+  const pre = document.createElement("pre");
+  let body = "";
+  if (type === "assistant_turn") {
+    div.classList.add("assistant");
+    body = (data.content || "(no text)") + (data.tool_calls?.length ? "\n→ " + data.tool_calls.map(c => c.name + " " + JSON.stringify(c.args)).join("\n→ ") : "");
+  } else if (type === "tool_finished") {
+    div.classList.add("tool");
+    body = (data.is_error ? "error: " : "") + data.preview;
+  } else {
+    body = JSON.stringify(data, null, 2);
+  }
+  pre.textContent = body;
+  div.appendChild(pre);
+  els.events.appendChild(div);
+  window.scrollTo(0, document.body.scrollHeight);
+}
+
+function finish(reason, answer) {
+  els.run.disabled = false;
+  els.cancel.disabled = true;
+  setStatus("finished · " + reason, reason === "final_answer" ? "" : "bad");
+  if (answer) {
+    els.answer.classList.remove("hidden");
+    els.answerText.textContent = answer;
+  }
+}
+
+function closeSource() {
+  if (source) { source.close(); source = null; }
+}
+
+els.form.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const task = els.task.value.trim();
+  if (!task) return;
+  els.events.innerHTML = "";
+  els.answer.classList.add("hidden");
+  els.run.disabled = true;
+  els.cancel.disabled = false;
+  setStatus("starting…");
+  try {
+    const res = await fetch("/api/runs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ task }),
+    });
+    if (!res.ok) {
+      const detail = await res.json().catch(() => ({}));
+      throw new Error(detail.detail || res.statusText);
+    }
+    const { run_id } = await res.json();
+    activeRun = run_id;
+    setStatus("running · " + run_id);
+    connect(run_id);
+  } catch (err) {
+    els.run.disabled = false;
+    els.cancel.disabled = true;
+    setStatus("error: " + err.message, "bad");
+  }
+});
+
+function connect(runId) {
+  closeSource();
+  source = new EventSource(`/api/runs/${runId}/events`);
+  let sawFinish = false;
+  const handle = (type, data) => {
+    if (type === "run_finished") { sawFinish = true; finish(data.reason, data.answer); return; }
+    addEvent(type, data);
+  };
+  for (const type of ["run_started", "model_requested", "assistant_turn", "tool_started", "tool_finished"]) {
+    source.addEventListener(type, (ev) => {
+      try { addEvent(type, JSON.parse(ev.data)); } catch { /* ignore */ }
+    });
+  }
+  source.addEventListener("run_finished", (ev) => {
+    try { handle("run_finished", JSON.parse(ev.data)); } catch { /* ignore */ }
+    closeSource();
+  });
+  source.onerror = () => {
+    closeSource();
+    if (activeRun && !sawFinish) {
+      fetch(`/api/runs/${activeRun}`)
+        .then(r => r.json())
+        .then(snap => {
+          if (snap.error) setStatus("finished · " + snap.reason + " · " + snap.error, "bad");
+          if (snap.answer) finish(snap.reason, snap.answer);
+        })
+        .catch(() => setStatus("connection lost", "bad"));
+    }
+  };
+}
+
+els.cancel.addEventListener("click", async () => {
+  if (!activeRun) return;
+  els.cancel.disabled = true;
+  setStatus("cancelling…");
+  try {
+    await fetch(`/api/runs/${activeRun}/cancel`, { method: "POST" });
+  } catch {
+    setStatus("cancel failed", "bad");
+  }
+});
+</script>
+</body>
+</html>
