@@ -12,6 +12,7 @@ one step at a time, following [Learn Harness Engineering](https://walkinglabs.gi
 - [Step 1 — Retrospective](docs/step-01-retro.md) — what shipped, deviations, open items
 - **Step 1 — Implementation: the loop, tools, CLI, and browser UI** (this README) — done
 - [Step 2 — Plan: Custom Execution Policies](docs/step-02-execution-policies-plan.md) — implemented (offline)
+- [Step 3 — Plan: Verification Loop (Generator / Evaluator)](docs/step-03-verification-loop-plan.md) — implemented (offline)
 
 ## Step 1: the ReAct loop
 
@@ -118,6 +119,29 @@ risk = ["read"]
 decision = "allow"
 ```
 
+## Step 3: verification loop
+
+The loop no longer trusts the generator's final answer. With `--verify`, an independent,
+tool-less evaluator call judges the answer against acceptance criteria *from the transcript*;
+a `fail` becomes a user message ("Verifier feedback (round N): ...") and the generator gets
+another bounded attempt. If rounds run out, the run stops with `verification_failed` — never a
+silent `final_answer`.
+
+```bash
+harness --verify "Compute 6*7 and quote the calculator output." --transcript runs/v.jsonl
+harness --verify --criteria-file acceptance.md "Refactor the parser."
+harness --verify --max-verifications 1 "Fix the failing test."
+AGENT_VERIFY=true harness web            # "Verify result" checkbox in the UI
+```
+
+The default criterion: the answer satisfies the task and every claim is supported by the
+transcript. Criteria files are `- ` bullets; each becomes a named criterion the evaluator must
+answer with a quoted piece of evidence. Malformed evaluator JSON is a protocol error
+(`verification_failed`), a transport failure is `model_error`, and the evaluator's own tokens
+count against `AGENT_MAX_TOKENS`. The same model is used by default; `--evaluator-model`
+picks a stronger judge. In the browser the answer panel shows a pass/fail verdict badge and the
+defects list.
+
 ### Configuration
 
 All configuration is environment variables (see `src/harness/config.py`):
@@ -133,13 +157,18 @@ All configuration is environment variables (see `src/harness/config.py`):
 | `AGENT_TOOL_OUTPUT_CHARS` | `4000` | Tool observation truncation |
 | `AGENT_POLICY` | `auto` | Default execution policy (`auto`, `read-only`, `plan`, `guarded`, `ask-all`, or a `.toml` path) |
 | `AGENT_APPROVAL_TIMEOUT` | `60` | Seconds to wait for an `ask` approval before denying |
+| `AGENT_VERIFY` | `false` | Run the evaluator before accepting the answer |
+| `AGENT_MAX_VERIFICATIONS` | `2` | Maximum evaluator rounds (1–10) |
+| `AGENT_EVALUATOR_MODEL` | — | Evaluator model (default: the generator's model) |
 
 ### Stop reasons
 
-`final_answer`, `max_steps`, `budget_exhausted`, `loop_detected`, `cancelled`, `model_error`.
-Exit codes: `0` answered, `1` errored (`model_error`), `2` stopped by a guardrail; the web UI
-shows the reason on the run. `--max-steps N` overrides the budget for a single run. Policy
-denials add no stop reason: the run continues with the denial as an error observation.
+`final_answer`, `max_steps`, `budget_exhausted`, `loop_detected`, `cancelled`, `model_error`,
+`verification_failed`.
+Exit codes: `0` answered, `1` errored (`model_error`), `2` stopped by a guardrail (including
+`verification_failed`); the web UI shows the reason on the run. `--max-steps N` overrides the
+budget for a single run. Policy denials add no stop reason: the run continues with the denial
+as an error observation.
 
 ## Layout
 
@@ -154,10 +183,11 @@ src/harness/
   model/openai_compat.py  OpenAI-compatible adapter (the only vendor-specific file)
   model/scripted.py       deterministic model for offline tests
   tools/                  calculator, read_file, write_file, registry, default_registry()
+  verify/                 Evaluator contract, criteria parsing, strict JSON evaluator
   web/app.py              FastAPI app + SSE endpoint + approval API
   web/static/index.html   no-build UI
-  cli.py                  `harness`, `harness web`, `--replay`, `--policy`, `--approve`
-tests/                    offline suite (100 tests), no network or API key needed
+  cli.py                  `harness`, `harness web`, `--replay`, `--policy`, `--approve`, `--verify`
+tests/                    offline suite (134 tests), no network or API key needed
 ```
 
 ## Design decisions, briefly
@@ -175,6 +205,8 @@ tests/                    offline suite (100 tests), no network or API key neede
 - **Browser UI with zero build step**: FastAPI serves one HTML file that uses `EventSource`.
 - **Policies are data plus one pure function**, enforced at the loop's tool seam, never in the
   prompt: the model cannot talk past a denial, and the same engine serves the CLI and the web.
+- **Generator and evaluator are separate roles**: the judge never sees the generator's system
+  prompt, can quote evidence, and a malformed verdict is an error, not a pass.
 
 ## Tests
 
@@ -187,7 +219,7 @@ uv run ruff format --check .
 The suite uses `ScriptedModel`, so it needs no network and no API key; it covers the loop's
 event ordering, all stop reasons, tool validation and truncation, the OpenAI wire format,
 transcript round-trips and crash tolerance, and the web API (including SSE replay,
-cancellation, policy enforcement, and approval flows).
+cancellation, policy enforcement, approval flows, and verification rounds).
 
 > If `tmp_path`-based tests fail with `PermissionError`, see the note in `tests/conftest.py`:
 > in some sandboxed Windows environments only plain `path.mkdir()` directories are writable.
@@ -204,8 +236,8 @@ constructed rather than after.
 
 Where this is weak, and what step 2 should attack:
 
-1. **No verification beyond tool success.** The loop trusts the model's final answer. Step 2
-   (course P07) introduces maker-checker: a separate evaluator that checks the goal.
+1. **No verification beyond tool success.** The loop trusts the model's final answer. Step 3
+   (course P05) adds a separate evaluator role that checks the goal against the transcript.
 2. **No context management.** The transcript grows until the token budget stops the run.
    Compaction/retrieval belongs next.
 3. **Prompt-only tool choice.** The system prompt is minimal and static; no skills, no
@@ -218,6 +250,6 @@ Where this is weak, and what step 2 should attack:
 
 ## Roadmap
 
-- Step 3: verification loop (generator/evaluator, acceptance criteria).
+- [x] [Step 3 — verification loop](docs/step-03-verification-loop-plan.md): generator/evaluator, grounded acceptance criteria, bounded revisions.
 - Step 4: context management (compaction, retrieval, token accounting).
 - Step 5: harness primitives — skills, external state, sub-agents.

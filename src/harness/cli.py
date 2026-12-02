@@ -16,6 +16,8 @@ from harness.model.openai_compat import OpenAIClient
 from harness.policy import Policy, PolicyError, describe_builtins, resolve_policy
 from harness.policy.console import ConsoleApprover
 from harness.tools import default_registry
+from harness.verify.criteria import criteria_from_text
+from harness.verify.evaluator import ModelEvaluator
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -48,6 +50,35 @@ def main(argv: list[str] | None = None) -> int:
         "--approve",
         action="store_true",
         help="Prompt on the terminal when a tool call asks for approval.",
+    )
+    parser.add_argument(
+        "--verify",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Run an independent evaluator before accepting the answer (default off).",
+    )
+    parser.add_argument(
+        "--max-verifications",
+        type=int,
+        metavar="N",
+        help="Maximum evaluator rounds when --verify is on (default AGENT_MAX_VERIFICATIONS=2).",
+    )
+    parser.add_argument(
+        "--evaluator-model",
+        metavar="NAME",
+        help="Model for the evaluator (default AGENT_EVALUATOR_MODEL or the generator's model).",
+    )
+    criteria_group = parser.add_mutually_exclusive_group()
+    criteria_group.add_argument(
+        "--criteria-file",
+        type=Path,
+        metavar="PATH",
+        help="Read acceptance criteria from a file of '- ' bullets.",
+    )
+    criteria_group.add_argument(
+        "--criteria",
+        metavar="TEXT",
+        help="Inline acceptance criteria, one per line.",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     args = parser.parse_args(argv)
@@ -82,6 +113,27 @@ def main(argv: list[str] | None = None) -> int:
         if args.max_steps < 1:
             parser.error("--max-steps must be at least 1")
         updates["max_steps"] = args.max_steps
+    verify = cfg.verify if args.verify is None else args.verify
+    if args.max_verifications is not None:
+        if not 1 <= args.max_verifications <= 10:
+            parser.error("--max-verifications must be between 1 and 10")
+        updates["max_verifications"] = args.max_verifications
+    if args.evaluator_model:
+        updates["evaluator_model"] = args.evaluator_model
+    updates["verify"] = verify
+    criteria_text = ""
+    if args.criteria_file is not None:
+        try:
+            criteria_text = args.criteria_file.read_text(encoding="utf-8")
+        except OSError as exc:
+            print(f"criteria error: cannot read {args.criteria_file}: {exc}", file=sys.stderr)
+            return 2
+    elif args.criteria:
+        criteria_text = args.criteria
+    criteria = criteria_from_text(criteria_text) if criteria_text.strip() else ()
+    if verify and criteria_text.strip() and not criteria:
+        print("criteria error: no criteria found in the input", file=sys.stderr)
+        return 2
     cfg = cfg.model_copy(update=updates)
 
     if not cfg.has_api_key:
@@ -101,6 +153,13 @@ def main(argv: list[str] | None = None) -> int:
                 args.transcript,
                 policy,
                 ConsoleApprover() if args.approve else None,
+                criteria=criteria,
+                verify=verify,
+                criteria_source=(
+                    str(args.criteria_file)
+                    if args.criteria_file is not None
+                    else criteria_text.strip()
+                ),
             )
         )
     except KeyboardInterrupt:
@@ -114,6 +173,8 @@ def main(argv: list[str] | None = None) -> int:
         f"reason: {result.reason}  steps={result.steps}  "
         f"tokens={result.input_tokens}/{result.output_tokens}  elapsed={result.elapsed_ms}ms"
     )
+    if result.verification is not None:
+        print(f"verdict: {result.verification.verdict}  verifications={result.verifications}")
     if args.transcript:
         print(f"transcript: {args.transcript}")
     return _exit_code(result.reason)
@@ -152,6 +213,10 @@ async def _run(
     transcript_path: Path | None,
     policy: Policy,
     approver: ConsoleApprover | None = None,
+    *,
+    criteria: tuple = (),
+    verify: bool = False,
+    criteria_source: str = "",
 ) -> LoopResult:
     run_id = uuid.uuid4().hex[:12]
     recorder: Recorder | None = None
@@ -163,9 +228,20 @@ async def _run(
             model=cfg.model,
             system=cfg.system,
             policy=policy.name,
+            verify=verify,
+            max_verifications=cfg.max_verifications,
+            evaluator_model=cfg.evaluator_model,
+            criteria=criteria_source,
         )
     sinks = (recorder.on_event,) if recorder else ()
     client = OpenAIClient.from_config(cfg)
+    evaluator = None
+    evaluator_client = None
+    if verify:
+        evaluator_client = OpenAIClient.from_config(
+            cfg.model_copy(update={"model": cfg.evaluator_model or cfg.model})
+        )
+        evaluator = ModelEvaluator(evaluator_client)
     loop = AgentLoop(
         model=client,
         tools=default_registry(),
@@ -173,6 +249,8 @@ async def _run(
         event_sinks=sinks,
         policy=policy,
         approver=approver,
+        evaluator=evaluator,
+        criteria=criteria,
     )
     try:
         result = await loop.run(
@@ -186,6 +264,8 @@ async def _run(
         raise
     finally:
         await client.aclose()
+        if evaluator_client is not None:
+            await evaluator_client.aclose()
     if recorder is not None:
         recorder.finish(result)
     return result
@@ -214,6 +294,18 @@ def format_timeline(result: LoopResult, *, verbose: bool = False) -> str:
         elif event.type == "approval_resolved":
             mark = "approved" if data["approved"] else "denied"
             lines.append(f"  step {data['step']}  approval {mark} by {data['by']}")
+        elif event.type == "verification_started":
+            names = ", ".join(data.get("criteria") or [])
+            lines.append(f"  verification {data['round']} started: {names}")
+        elif event.type == "verification_result":
+            defects = "; ".join(data.get("defects") or [])
+            detail = f"  defects: {defects}" if (verbose and defects) else ""
+            lines.append(
+                f"  verification {data['round']} verdict: {data['verdict']} "
+                f"(score {data['score']}){detail}"
+            )
+        elif event.type == "verification_feedback":
+            lines.append(f"  verification {data['round']} feedback: {data['feedback']}")
         elif event.type == "tool_finished":
             mark = "error" if data.get("is_error") else "ok"
             preview = data.get("preview") or ""

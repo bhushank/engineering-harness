@@ -74,6 +74,9 @@ class Config(BaseModel):
     tool_output_chars: int = Field(default=4_000, ge=200)
     policy: str = "auto"
     approval_timeout_s: float = Field(default=60.0, gt=0)
+    verify: bool = False
+    max_verifications: int = Field(default=2, ge=1, le=10)
+    evaluator_model: str = ""
     workspace: Path = Field(default_factory=Path.cwd)
 
     @classmethod
@@ -92,6 +95,9 @@ class Config(BaseModel):
             tool_output_chars=_env_int("AGENT_TOOL_OUTPUT_CHARS", 4_000),
             policy=os.environ.get("AGENT_POLICY", "auto"),
             approval_timeout_s=_env_float("AGENT_APPROVAL_TIMEOUT", 60.0),
+            verify=os.environ.get("AGENT_VERIFY", "").lower() in {"1", "true", "yes", "on"},
+            max_verifications=_env_int("AGENT_MAX_VERIFICATIONS", 2),
+            evaluator_model=os.environ.get("AGENT_EVALUATOR_MODEL", ""),
             workspace=workspace or Path.cwd(),
         )
 

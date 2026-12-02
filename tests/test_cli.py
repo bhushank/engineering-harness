@@ -9,6 +9,17 @@ from harness.cli import main
 from harness.loop.transcript import read_transcript, render_replay
 from harness.loop.types import AssistantTurn, ToolCall
 from harness.model.scripted import ScriptedModel
+from harness.verify.types import Evaluation
+
+
+class _FakeEvaluator:
+    """Offline evaluator: always passes, records nothing."""
+
+    def __init__(self, _model: object) -> None:
+        pass
+
+    async def evaluate(self, **kwargs: object) -> Evaluation:
+        return Evaluation(verdict="pass", score=4, feedback="ok")
 
 
 def _call(expression: str, call_id: str) -> ToolCall:
@@ -97,3 +108,40 @@ def test_policy_flag_lands_in_transcript(monkeypatch, tmp_path: Path) -> None:
     tool_messages = [m for m in tf.messages if m.role == "tool"]
     assert tool_messages and "denied write_file" in (tool_messages[0].content or "")
     assert "policy: deny write_file" in render_replay(tf)
+
+
+def test_verify_flag_passes_and_records_meta(monkeypatch, tmp_path: Path) -> None:
+    _wired(monkeypatch, [AssistantTurn(content="42")])
+    monkeypatch.setattr("harness.cli.ModelEvaluator", _FakeEvaluator)
+    path = tmp_path / "run.jsonl"
+
+    code = main(["--verify", "compute 6*7", "--transcript", str(path)])
+
+    assert code == 0
+    tf = read_transcript(path)
+    assert tf.meta["verify"] is True
+    assert tf.meta["max_verifications"] == 2
+    assert tf.result is not None and tf.result["verdict"] == "pass"
+    assert "verification: pass (round 1" in render_replay(tf)
+
+
+def test_missing_criteria_file_exits_2(monkeypatch, tmp_path: Path, capsys) -> None:
+    _wired(monkeypatch, [AssistantTurn(content="42")])
+    missing = tmp_path / "nope.md"
+    assert main(["--verify", "--criteria-file", str(missing), "do it"]) == 2
+    assert "cannot read" in capsys.readouterr().err
+
+
+def test_empty_criteria_with_verify_exits_2(monkeypatch, tmp_path: Path, capsys) -> None:
+    _wired(monkeypatch, [AssistantTurn(content="42")])
+    empty = tmp_path / "empty.md"
+    empty.write_text("# only a comment\n", encoding="utf-8")
+    assert main(["--verify", "--criteria-file", str(empty), "do it"]) == 2
+    assert "no criteria" in capsys.readouterr().err
+
+
+def test_criteria_flag_and_file_are_mutually_exclusive() -> None:
+    import pytest
+
+    with pytest.raises(SystemExit):
+        main(["--criteria", "a", "--criteria-file", "b.md", "do it"])

@@ -38,6 +38,10 @@ class Recorder:
         model: str,
         system: str,
         policy: str = "auto",
+        verify: bool = False,
+        max_verifications: int = 2,
+        evaluator_model: str = "",
+        criteria: str = "",
     ) -> None:
         self.path = path
         self._fh: TextIO = path.open("w", encoding="utf-8")
@@ -49,6 +53,10 @@ class Recorder:
                 "model": model,
                 "system": system,
                 "policy": policy,
+                "verify": verify,
+                "max_verifications": max_verifications,
+                "evaluator_model": evaluator_model,
+                "criteria": criteria,
                 "started_at": time.time(),
             }
         )
@@ -76,6 +84,9 @@ class Recorder:
                     "output_tokens": result.output_tokens,
                     "elapsed_ms": result.elapsed_ms,
                     "error": result.error,
+                    "verifications": result.verifications,
+                    "verified": bool(result.verification and result.verification.verdict == "pass"),
+                    "verdict": result.verification.verdict if result.verification else None,
                 },
             }
         )
@@ -121,11 +132,36 @@ def _render_policy_events(events: list[dict[str, Any]]) -> list[str]:
     return lines
 
 
+def _render_verification_events(events: list[dict[str, Any]]) -> list[str]:
+    lines: list[str] = []
+    for event in events:
+        name = event.get("event")
+        if name == "verification_started":
+            criteria = ", ".join(event.get("criteria") or [])
+            lines.append(f"verification: round {event['round']} started ({criteria})")
+        elif name == "verification_result":
+            verdict = event.get("verdict")
+            defects = "; ".join(event.get("defects") or [])
+            suffix = f": {defects}" if defects else ""
+            score = event.get("score")
+            lines.append(f"verification: {verdict} (round {event['round']}, score {score}){suffix}")
+        elif name == "verification_feedback":
+            lines.append(
+                f"verification: feedback (round {event['round']}): {event.get('feedback')}"
+            )
+    return lines
+
+
 def render_replay(tf: TranscriptFile) -> str:
     meta = tf.meta
-    lines = [
+    header = (
         f"run {meta.get('run_id', '?')}  model={meta.get('model', '?')}  "
-        f"policy={meta.get('policy', 'auto')}",
+        f"policy={meta.get('policy', 'auto')}"
+    )
+    if meta.get("verify"):
+        header += f"  verify={meta.get('max_verifications', '?')} rounds"
+    lines = [
+        header,
         f"task: {meta.get('task', '')}",
         "",
     ]
@@ -142,6 +178,10 @@ def render_replay(tf: TranscriptFile) -> str:
     if policy_lines:
         lines.append("")
         lines.extend(policy_lines)
+    verification_lines = _render_verification_events(tf.events)
+    if verification_lines:
+        lines.append("")
+        lines.extend(verification_lines)
     lines.append("")
     if tf.result:
         lines.append(f"answer: {tf.result.get('answer')}")
@@ -149,6 +189,9 @@ def render_replay(tf: TranscriptFile) -> str:
             "reason: {reason}  steps={steps}  tokens={input_tokens}/{output_tokens}  "
             "elapsed={elapsed_ms}ms".format(**tf.result)
         )
+        if tf.result.get("verdict"):
+            count = tf.result.get("verifications", 0)
+            lines.append(f"verdict: {tf.result['verdict']}  verifications={count}")
     else:
         lines.append("(no result line; run was interrupted)")
     return "\n".join(lines)

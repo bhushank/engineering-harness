@@ -28,6 +28,9 @@ from harness.policy import (
     resolve_policy,
 )
 from harness.tools import default_registry
+from harness.verify.criteria import criteria_from_text
+from harness.verify.evaluator import ModelEvaluator
+from harness.verify.types import Criterion, Evaluator
 
 STATIC_DIR = Path(__file__).parent / "static"
 
@@ -36,6 +39,8 @@ class StartRunRequest(BaseModel):
     task: str = Field(min_length=1, max_length=20_000)
     max_steps: int | None = Field(default=None, ge=1, le=100)
     policy: str | None = Field(default=None, description="Built-in policy name.")
+    verify: bool = Field(default=False, description="Run an evaluator before accepting the answer.")
+    criteria: str | None = Field(default=None, max_length=20_000)
 
 
 class ApprovalDecision(BaseModel):
@@ -47,6 +52,7 @@ class Run:
     run_id: str
     task: str
     policy: str = "auto"
+    verify: bool = False
     events: list[Event] = field(default_factory=list)
     result: LoopResult | None = None
     error: str | None = None
@@ -61,6 +67,7 @@ class Run:
             "run_id": self.run_id,
             "task": self.task,
             "policy": self.policy,
+            "verify": self.verify,
             "status": self.status,
             "error": self.error,
             "events": [event.to_dict() for event in self.events],
@@ -84,6 +91,24 @@ class Run:
                     "input_tokens": self.result.input_tokens,
                     "output_tokens": self.result.output_tokens,
                     "elapsed_ms": self.result.elapsed_ms,
+                    "verifications": self.result.verifications,
+                    "verification": (
+                        {
+                            "verdict": self.result.verification.verdict,
+                            "score": self.result.verification.score,
+                            "defects": list(self.result.verification.defects),
+                            "criteria": [
+                                {
+                                    "criterion": item.criterion,
+                                    "met": item.met,
+                                    "evidence": item.evidence,
+                                }
+                                for item in self.result.verification.criteria
+                            ],
+                        }
+                        if self.result.verification is not None
+                        else None
+                    ),
                 }
             )
         return data
@@ -109,9 +134,11 @@ class RunStore:
         self,
         config: Config,
         model_factory: Callable[[Config], ModelClient] | None = None,
+        evaluator_factory: Callable[[Config], ModelClient] | None = None,
     ) -> None:
         self.config = config
         self.model_factory = model_factory
+        self.evaluator_factory = evaluator_factory
         self.runs: dict[str, Run] = {}
 
     def get(self, run_id: str) -> Run:
@@ -126,19 +153,38 @@ class RunStore:
         *,
         max_steps: int | None = None,
         policy: Policy | None = None,
+        verify: bool = False,
+        criteria: tuple[Criterion, ...] = (),
     ) -> Run:
         policy_name = policy.name if policy is not None else self.config.policy
-        run = Run(run_id=uuid.uuid4().hex[:12], task=task, policy=policy_name)
+        run = Run(run_id=uuid.uuid4().hex[:12], task=task, policy=policy_name, verify=verify)
         self.runs[run.run_id] = run
-        updates: dict[str, object] = {"policy": policy_name}
+        updates: dict[str, object] = {"policy": policy_name, "verify": verify}
         if max_steps is not None:
             updates["max_steps"] = max_steps
         cfg = self.config.model_copy(update=updates)
-        run.handle = asyncio.create_task(self._execute(run, cfg, policy))
+        run.handle = asyncio.create_task(self._execute(run, cfg, policy, criteria))
         return run
 
-    async def _execute(self, run: Run, cfg: Config, policy: Policy | None) -> None:
+    async def _execute(
+        self,
+        run: Run,
+        cfg: Config,
+        policy: Policy | None,
+        criteria: tuple[Criterion, ...] = (),
+    ) -> None:
+        evaluator: Evaluator | None = None
+        evaluator_client: ModelClient | None = None
         try:
+            if cfg.verify:
+                evaluator_client = (
+                    self.evaluator_factory(cfg)
+                    if self.evaluator_factory is not None
+                    else OpenAIClient.from_config(
+                        cfg.model_copy(update={"model": cfg.evaluator_model or cfg.model})
+                    )
+                )
+                evaluator = ModelEvaluator(evaluator_client)
             model = (
                 self.model_factory(cfg)
                 if self.model_factory is not None
@@ -151,6 +197,8 @@ class RunStore:
                 event_sinks=(run.events.append,),
                 policy=policy,
                 approver=_WebApprover(run),
+                evaluator=evaluator,
+                criteria=criteria,
             )
             run.result = await loop.run(run.task, run_id=run.run_id)
         except asyncio.CancelledError:
@@ -164,6 +212,8 @@ class RunStore:
             run.events.append(Event("run_finished", {"reason": "model_error", "error": run.error}))
         finally:
             run.status = "finished"
+            if evaluator_client is not None and hasattr(evaluator_client, "aclose"):
+                await evaluator_client.aclose()
 
     def cancel(self, run_id: str) -> Run:
         run = self.get(run_id)
@@ -213,9 +263,10 @@ async def _event_stream(run: Run, request: Request) -> AsyncIterator[str]:
 def create_app(
     config: Config | None = None,
     model_factory: Callable[[Config], ModelClient] | None = None,
+    evaluator_factory: Callable[[Config], ModelClient] | None = None,
 ) -> FastAPI:
     cfg = config or Config.from_env()
-    store = RunStore(cfg, model_factory=model_factory)
+    store = RunStore(cfg, model_factory=model_factory, evaluator_factory=evaluator_factory)
     app = FastAPI(title="harness", version="0.1.0")
     app.state.store = store
 
@@ -245,7 +296,18 @@ def create_app(
                 policy = resolve_policy(body.policy)
             except PolicyError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
-        run = store.start(body.task, max_steps=body.max_steps, policy=policy)
+        criteria = criteria_from_text(body.criteria) if body.criteria else ()
+        if body.criteria and body.criteria.strip() and not criteria:
+            raise HTTPException(
+                status_code=400, detail="criteria error: no criteria found in the input"
+            )
+        run = store.start(
+            body.task,
+            max_steps=body.max_steps,
+            policy=policy,
+            verify=body.verify,
+            criteria=criteria,
+        )
         return {"run_id": run.run_id}
 
     @app.get("/api/runs/{run_id}")

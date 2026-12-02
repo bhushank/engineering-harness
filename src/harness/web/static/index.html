@@ -52,7 +52,10 @@
   .ev.error, .ev.bad { border-left-color: var(--err); }
   pre { margin: 4px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.45 Consolas, monospace; }
   .answer { margin-top: 18px; padding: 14px 16px; border: 1px solid #2f4f3a; border-radius: 10px; background: #12211a; }
-  .answer.hidden { display: none; }
+  .answer.hidden, .hidden { display: none; }
+  #verdict { margin-top: 10px; font-size: 12px; }
+  #verdict.bad { color: var(--bad); }
+  #verdict.good { color: var(--good); }
   .hint { color: var(--muted); font-size: 12px; margin: 10px 0 0; }
   a { color: var(--accent); }
 </style>
@@ -61,7 +64,7 @@
 <main>
   <header>
     <h1>harness</h1>
-    <span class="sub">step 2 · execution policies, approvals, one ReAct loop</span>
+    <span class="sub">step 3 · verification loop, one ReAct loop</span>
     <span class="sub grow" id="meta"></span>
   </header>
 
@@ -71,16 +74,18 @@
       <div class="row">
         <label class="sub" for="policy">policy</label>
         <select id="policy" title="Execution policy for this run"></select>
+        <label class="sub"><input id="verify" type="checkbox"> verify result</label>
         <button id="run" class="primary" type="submit">Run</button>
         <button id="cancel" type="button" disabled>Cancel</button>
         <span id="status" class="status grow">idle</span>
       </div>
+      <textarea id="criteria" class="hidden" placeholder="Optional acceptance criteria, one '- ' bullet per line."></textarea>
       <p class="hint">The agent runs in the server process. Tool calls, policy decisions and approval requests stream below via SSE.</p>
     </form>
   </div>
 
   <div id="events"></div>
-  <div id="answer" class="answer hidden"><strong>Answer</strong><pre id="answer-text"></pre></div>
+  <div id="answer" class="answer hidden"><strong>Answer</strong><pre id="answer-text"></pre><div id="verdict" class="hidden"></div></div>
 </main>
 
 <script>
@@ -88,6 +93,9 @@ const els = {
   form: document.getElementById("run-form"),
   task: document.getElementById("task"),
   policy: document.getElementById("policy"),
+  verify: document.getElementById("verify"),
+  criteria: document.getElementById("criteria"),
+  verdict: document.getElementById("verdict"),
   run: document.getElementById("run"),
   cancel: document.getElementById("cancel"),
   status: document.getElementById("status"),
@@ -97,6 +105,10 @@ const els = {
 };
 let activeRun = null;
 let source = null;
+
+els.verify.addEventListener("change", () => {
+  els.criteria.classList.toggle("hidden", !els.verify.checked);
+});
 
 Promise.all([
   fetch("/api/config").then((r) => r.json()),
@@ -140,6 +152,17 @@ function addEvent(type, data) {
   } else if (type === "policy_decision") {
     div.classList.add("policy");
     body = `${data.decision} ${data.tool}: ${data.reason}`;
+  } else if (type === "verification_started") {
+    div.classList.add("policy");
+    body = `round ${data.round} started · ${(data.criteria || []).join(", ")}`;
+  } else if (type === "verification_result") {
+    div.classList.add("policy");
+    const defects = (data.defects || []).length ? "\\ndefects: " + data.defects.join("; ") : "";
+    body = `round ${data.round} → ${data.verdict} (score ${data.score})${defects}`;
+    showVerdict(data);
+  } else if (type === "verification_feedback") {
+    div.classList.add("policy");
+    body = `round ${data.round} feedback: ${data.feedback}`;
   } else if (type === "approval_unavailable") {
     div.classList.add("policy", "bad");
     body = `${data.tool}: ${data.reason}`;
@@ -200,6 +223,13 @@ async function decideApproval(approvalId, approved) {
   } catch { /* the SSE resolution still arrives if the request landed */ }
 }
 
+function showVerdict(data) {
+  els.verdict.classList.remove("hidden", "good", "bad");
+  const defects = (data.defects || []).length ? " · defects: " + data.defects.join("; ") : "";
+  els.verdict.textContent = `verdict: ${data.verdict} (score ${data.score})${defects}`;
+  els.verdict.classList.add(data.verdict === "pass" ? "good" : "bad");
+}
+
 function finish(reason, answer) {
   els.run.disabled = false;
   els.cancel.disabled = true;
@@ -220,6 +250,7 @@ els.form.addEventListener("submit", async (e) => {
   if (!task) return;
   els.events.innerHTML = "";
   els.answer.classList.add("hidden");
+  els.verdict.classList.add("hidden");
   els.run.disabled = true;
   els.cancel.disabled = false;
   setStatus("starting…");
@@ -227,7 +258,12 @@ els.form.addEventListener("submit", async (e) => {
     const res = await fetch("/api/runs", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ task, policy: els.policy.value || undefined }),
+      body: JSON.stringify({
+        task,
+        policy: els.policy.value || undefined,
+        verify: els.verify.checked,
+        criteria: els.criteria.value.trim() || undefined,
+      }),
     });
     if (!res.ok) {
       const detail = await res.json().catch(() => ({}));
@@ -261,6 +297,7 @@ function connect(runId) {
   for (const type of [
     "run_started", "model_requested", "assistant_turn",
     "policy_decision", "approval_unavailable", "tool_started", "tool_finished",
+    "verification_started", "verification_result", "verification_feedback",
   ]) {
     listen(type, (data) => addEvent(type, data));
   }
@@ -268,6 +305,7 @@ function connect(runId) {
   listen("approval_resolved", (data) => resolveApprovalCard(data.approval_id, data.approved, data.by));
   listen("run_finished", (data) => {
     sawFinish = true;
+    if (data.verdict) showVerdict({ verdict: data.verdict, score: "-", defects: [] });
     finish(data.reason, data.answer);
     closeSource();
   });

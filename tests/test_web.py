@@ -66,6 +66,30 @@ def _parse_sse(text: str) -> list[tuple[str, dict]]:
     return events
 
 
+PASS_JSON = json.dumps(
+    {
+        "verdict": "pass",
+        "score": 4,
+        "criteria": [{"criterion": "task_satisfied", "met": True, "evidence": "42"}],
+        "defects": [],
+        "feedback": "",
+    }
+)
+
+
+def _verify_client(
+    generator_turns: list[AssistantTurn], evaluator_turns: list[AssistantTurn]
+) -> TestClient:
+    cfg = Config(model="scripted", api_key="k")
+    return TestClient(
+        create_app(
+            cfg,
+            model_factory=lambda _cfg: ScriptedModel(generator_turns),
+            evaluator_factory=lambda _cfg: ScriptedModel(evaluator_turns),
+        )
+    )
+
+
 @pytest.fixture()
 def client() -> Iterator[TestClient]:
     yield _client(_tool_turns())
@@ -75,7 +99,7 @@ def test_index_serves_ui(client: TestClient) -> None:
     res = client.get("/")
     assert res.status_code == 200
     assert res.headers["content-type"].startswith("text/html")
-    assert "step 2" in res.text
+    assert "step 3" in res.text
 
 
 def test_config_endpoint(client: TestClient) -> None:
@@ -294,3 +318,80 @@ def test_unknown_approval_is_404(tmp_path) -> None:
     _wait_done(client, run_id)
     res = client.post(f"/api/runs/{run_id}/approvals/nope", json={"approved": True})
     assert res.status_code == 404
+
+
+def test_verify_off_snapshot_has_no_verification() -> None:
+    client = _client([AssistantTurn(content="42")])
+    run_id = client.post("/api/runs", json={"task": "x"}).json()["run_id"]
+    snap = _wait_done(client, run_id)
+    assert snap["verification"] is None
+    assert snap["verifications"] == 0
+    assert not any(e["event"].startswith("verification") for e in snap["events"])
+
+
+def test_verify_on_passes_first_round() -> None:
+    with _verify_client(
+        [AssistantTurn(content="42")], [AssistantTurn(content=PASS_JSON)]
+    ) as client:
+        run_id = client.post("/api/runs", json={"task": "x", "verify": True}).json()["run_id"]
+        snap = _wait_done(client, run_id)
+        assert snap["reason"] == "final_answer"
+        assert snap["verifications"] == 1
+        assert snap["verification"] is not None
+        assert snap["verification"]["verdict"] == "pass"
+        assert snap["verification"]["score"] == 4
+        types = [e["event"] for e in snap["events"]]
+        assert types[-3:] == ["verification_started", "verification_result", "run_finished"]
+
+
+def test_verify_invalid_criteria_is_400() -> None:
+    with _verify_client(
+        [AssistantTurn(content="42")], [AssistantTurn(content=PASS_JSON)]
+    ) as client:
+        res = client.post("/api/runs", json={"task": "x", "verify": True, "criteria": "# comment"})
+        assert res.status_code == 400
+        assert "criteria" in res.json()["detail"]
+
+
+def test_verify_with_criteria_reaches_evaluator() -> None:
+    fail = json.dumps(
+        {
+            "verdict": "fail",
+            "score": 1,
+            "criteria": [{"criterion": "answers correctly", "met": False, "evidence": ""}],
+            "defects": ["no supporting transcript"],
+            "feedback": "quote the tool output",
+        }
+    )
+    passed = json.dumps(
+        {
+            "verdict": "pass",
+            "score": 4,
+            "criteria": [
+                {"criterion": "answers correctly", "met": True, "evidence": "assistant: 42"}
+            ],
+            "defects": [],
+            "feedback": "",
+        }
+    )
+    evaluator = ScriptedModel([AssistantTurn(content=fail), AssistantTurn(content=passed)])
+    cfg = Config(model="scripted", api_key="k")
+    app = create_app(
+        cfg,
+        model_factory=lambda _cfg: ScriptedModel(
+            [AssistantTurn(content="41"), AssistantTurn(content="42")]
+        ),
+        evaluator_factory=lambda _cfg: evaluator,
+    )
+    with TestClient(app) as client:
+        run_id = client.post(
+            "/api/runs",
+            json={"task": "x", "verify": True, "criteria": "- answers correctly"},
+        ).json()["run_id"]
+        snap = _wait_done(client, run_id)
+        assert snap["reason"] == "final_answer"
+        assert snap["verifications"] == 2
+        types = [e["event"] for e in snap["events"]]
+        assert "verification_feedback" in types
+        second_prompt = evaluator.requests[-1]["messages"][0].content
+        assert "answers correctly" in second_prompt
