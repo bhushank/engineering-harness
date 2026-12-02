@@ -40,6 +40,7 @@ class Calculator:
         "parentheses. No variables or functions. Use it instead of doing arithmetic mentally."
     )
     args_model = CalculatorArgs
+    risk = "read"
 
     async def run(self, args: CalculatorArgs, ctx: ToolContext) -> ToolResult:
         value = evaluate(args.expression)

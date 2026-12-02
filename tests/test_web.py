@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from harness.config import Config
 from harness.loop.types import AssistantTurn, ToolCall
 from harness.model.scripted import ScriptedModel
-from harness.web.app import create_app
+from harness.web.app import _event_stream, create_app
 
 
 class SlowModel(ScriptedModel):
@@ -22,6 +22,13 @@ class SlowModel(ScriptedModel):
     async def complete(self, **kwargs: object) -> AssistantTurn:  # type: ignore[override]
         await asyncio.sleep(2)
         return await super().complete(**kwargs)  # type: ignore[arg-type]
+
+
+class DisconnectingRequest:
+    """Minimal Request stand-in that reports the client as gone."""
+
+    async def is_disconnected(self) -> bool:
+        return True
 
 
 def _client(turns: list[AssistantTurn], *, slow: bool = False) -> TestClient:
@@ -68,12 +75,26 @@ def test_index_serves_ui(client: TestClient) -> None:
     res = client.get("/")
     assert res.status_code == 200
     assert res.headers["content-type"].startswith("text/html")
-    assert "step 1" in res.text
+    assert "step 2" in res.text
+
+
+def test_config_endpoint(client: TestClient) -> None:
+    data = client.get("/api/config").json()
+    assert data["model"] == "scripted"
+    assert data["api_key_set"] is True
+    assert data["policy"] == "auto"
+
+
+def test_policies_endpoint(client: TestClient) -> None:
+    data = client.get("/api/policies").json()
+    names = {item["name"] for item in data["policies"]}
+    assert names == {"auto", "read-only", "plan", "guarded", "ask-all"}
+    assert data["default"] == "auto"
 
 
 def test_run_lifecycle_and_sse(client: TestClient) -> None:
     res = client.post("/api/runs", json={"task": "what is 2+2?"})
-    assert res.status_code == 200
+    assert res.status_code == 202
     run_id = res.json()["run_id"]
 
     snap = _wait_done(client, run_id)
@@ -93,6 +114,9 @@ def test_run_lifecycle_and_sse(client: TestClient) -> None:
     assert "assistant_turn" in types
     assert events[-1][1]["reason"] == "final_answer"
     assert events[-1][1]["answer"] == "4"
+    assert [data["seq"] for _, data in events] == list(range(len(events)))
+    assert {data["run_id"] for _, data in events} == {run_id}
+    assert all(isinstance(data["ts"], float) for _, data in events)
 
     final_turn = [data for name, data in events if name == "assistant_turn"][-1]
     assert final_turn["content"] == "4"
@@ -121,3 +145,152 @@ def test_start_rejected_without_api_key() -> None:
     res = client.post("/api/runs", json={"task": "hi"})
     assert res.status_code == 400
     assert "API key" in res.json()["detail"]
+
+
+def test_max_steps_override() -> None:
+    calls = tuple(
+        AssistantTurn(
+            content="",
+            tool_calls=(ToolCall(f"c{i}", "calculator", f'{{"expression": "{i}+1"}}', {}),),
+            stop_reason="tool_calls",
+        )
+        for i in range(5)
+    )
+    cfg = Config(model="scripted", api_key="k")
+    client = TestClient(create_app(cfg, model_factory=lambda _cfg: ScriptedModel(list(calls))))
+    res = client.post("/api/runs", json={"task": "loop", "max_steps": 2})
+    assert res.status_code == 202
+    snap = _wait_done(client, res.json()["run_id"])
+    assert snap["reason"] == "max_steps"
+    assert snap["steps"] == 2
+
+
+async def test_sse_disconnect_cancels_run() -> None:
+    cfg = Config(model="scripted", api_key="k")
+    app = create_app(cfg, model_factory=lambda _cfg: SlowModel([AssistantTurn(content="x")]))
+    store = app.state.store
+    run = store.start("wait")
+    await asyncio.sleep(0.05)
+
+    chunks = [chunk async for chunk in _event_stream(run, DisconnectingRequest())]
+
+    assert chunks[0].startswith("retry:")
+    assert run.status == "finished"
+    assert run.result is not None
+    assert run.result.reason == "cancelled"
+
+
+def test_concurrent_runs_are_isolated() -> None:
+    client = _client([AssistantTurn(content="slow")], slow=True)
+    a = client.post("/api/runs", json={"task": "A"}).json()["run_id"]
+    b = client.post("/api/runs", json={"task": "B"}).json()["run_id"]
+    time.sleep(0.2)
+    for run_id in (a, b):
+        assert client.post(f"/api/runs/{run_id}/cancel").status_code == 200
+
+    assert _wait_done(client, a)["reason"] == "cancelled"
+    assert _wait_done(client, b)["reason"] == "cancelled"
+
+    for run_id in (a, b):
+        events = _parse_sse(client.get(f"/api/runs/{run_id}/events").text)
+        assert [data["seq"] for _, data in events] == list(range(len(events)))
+        assert {data["run_id"] for _, data in events} == {run_id}
+
+
+def _write_turns() -> list[AssistantTurn]:
+    call = ToolCall(
+        "w1",
+        "write_file",
+        '{"path": "out.txt", "content": "hello"}',
+        {"path": "out.txt", "content": "hello"},
+    )
+    return [
+        AssistantTurn(content="", tool_calls=(call,), stop_reason="tool_calls"),
+        AssistantTurn(content="done"),
+    ]
+
+
+def _write_client(workspace) -> TestClient:  # noqa: ANN001
+    cfg = Config(model="scripted", api_key="k", workspace=workspace)
+    return TestClient(create_app(cfg, model_factory=lambda _cfg: ScriptedModel(_write_turns())))
+
+
+def _wait_pending(client: TestClient, run_id: str, timeout: float = 5.0) -> dict:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        snap = client.get(f"/api/runs/{run_id}").json()
+        if snap["pending_approvals"]:
+            return snap
+        if snap["status"] != "running":
+            raise AssertionError(f"run finished without asking for approval: {snap}")
+        time.sleep(0.02)
+    raise AssertionError("no approval request arrived in time")
+
+
+def test_unknown_policy_is_rejected(tmp_path) -> None:
+    client = _write_client(tmp_path)
+    res = client.post("/api/runs", json={"task": "write", "policy": "nope"})
+    assert res.status_code == 400
+    assert "unknown policy" in res.json()["detail"]
+
+
+def test_read_only_policy_denies_write(tmp_path) -> None:
+    client = _write_client(tmp_path)
+    res = client.post("/api/runs", json={"task": "write", "policy": "read-only"})
+    assert res.status_code == 202
+    snap = _wait_done(client, res.json()["run_id"])
+
+    assert snap["reason"] == "final_answer"
+    assert snap["policy"] == "read-only"
+    assert not (tmp_path / "out.txt").exists()
+    decisions = [e for e in snap["events"] if e["event"] == "policy_decision"]
+    assert decisions and decisions[0]["decision"] == "deny"
+
+
+def test_guarded_policy_approval_flow(tmp_path) -> None:
+    with _write_client(tmp_path) as client:
+        res = client.post("/api/runs", json={"task": "write", "policy": "guarded"})
+        assert res.status_code == 202
+        run_id = res.json()["run_id"]
+
+        snap = _wait_pending(client, run_id)
+        pending = snap["pending_approvals"][0]
+        assert pending["tool"] == "write_file"
+
+        decided = client.post(
+            f"/api/runs/{run_id}/approvals/{pending['approval_id']}",
+            json={"approved": True},
+        )
+        assert decided.status_code == 200
+        assert decided.json()["approved"] is True
+
+        snap = _wait_done(client, run_id)
+        assert snap["reason"] == "final_answer"
+        assert (tmp_path / "out.txt").read_text(encoding="utf-8") == "hello"
+        types = [e["event"] for e in snap["events"]]
+        assert "approval_requested" in types
+        assert "approval_resolved" in types
+
+
+def test_approval_denied(tmp_path) -> None:
+    with _write_client(tmp_path) as client:
+        run_id = client.post("/api/runs", json={"task": "write", "policy": "guarded"}).json()[
+            "run_id"
+        ]
+        snap = _wait_pending(client, run_id)
+        approval_id = snap["pending_approvals"][0]["approval_id"]
+        client.post(f"/api/runs/{run_id}/approvals/{approval_id}", json={"approved": False})
+
+        snap = _wait_done(client, run_id)
+        assert snap["reason"] == "final_answer"
+        assert not (tmp_path / "out.txt").exists()
+        tool_msgs = [m for m in snap["events"] if m["event"] == "tool_finished"]
+        assert tool_msgs and "approval denied by human" in tool_msgs[0]["preview"]
+
+
+def test_unknown_approval_is_404(tmp_path) -> None:
+    client = _write_client(tmp_path)
+    run_id = client.post("/api/runs", json={"task": "x"}).json()["run_id"]
+    _wait_done(client, run_id)
+    res = client.post(f"/api/runs/{run_id}/approvals/nope", json={"approved": True})
+    assert res.status_code == 404

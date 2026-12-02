@@ -3,11 +3,12 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>harness · step 1</title>
+<title>harness · step 2</title>
 <style>
   :root {
     --bg: #0f1217; --panel: #161b22; --border: #2b333d; --text: #d7dee8;
-    --muted: #8b98a8; --accent: #4ea1ff; --ok: #3fb950; --err: #f85149;
+    --muted: #8b98a8; --accent: #4ea1ff; --ok: #3fb950; --err: #f85149; --warn: #d29922;
+    --policy: #8957e5;
   }
   * { box-sizing: border-box; }
   body {
@@ -25,20 +26,28 @@
     background: #0b0e13; color: var(--text); border: 1px solid var(--border); border-radius: 8px;
     font: inherit;
   }
-  textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
-  .row { display: flex; gap: 10px; align-items: center; }
+  textarea:focus, select:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+  select {
+    padding: 7px 10px; border-radius: 8px; border: 1px solid var(--border);
+    background: #0b0e13; color: var(--text); font: inherit;
+  }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .grow { margin-left: auto; }
   button {
     padding: 8px 18px; border-radius: 8px; border: 1px solid var(--border);
     background: #212a35; color: #fff; font: inherit; cursor: pointer;
   }
   button.primary { background: #1f6feb; border-color: #1f6feb; }
+  button.small { padding: 4px 12px; font-size: 13px; }
   button:disabled { opacity: .45; cursor: default; }
-  .status { margin-left: auto; color: var(--muted); font-size: 13px; }
+  .status { color: var(--muted); font-size: 13px; }
   #events { margin-top: 18px; display: grid; gap: 8px; }
   .ev { border-left: 3px solid var(--border); padding: 6px 10px; background: #10151c; border-radius: 0 8px 8px 0; }
   .ev .tag { font-size: 10px; letter-spacing: .12em; text-transform: uppercase; color: var(--muted); }
   .ev.assistant { border-left-color: var(--accent); }
-  .ev.tool { border-left-color: #d29922; }
+  .ev.tool { border-left-color: var(--warn); }
+  .ev.policy { border-left-color: var(--policy); }
+  .ev.approval { border-left-color: var(--policy); background: #1a1526; }
   .ev.done { border-left-color: var(--ok); }
   .ev.error, .ev.bad { border-left-color: var(--err); }
   pre { margin: 4px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.45 Consolas, monospace; }
@@ -52,18 +61,21 @@
 <main>
   <header>
     <h1>harness</h1>
-    <span class="sub">step 1 · one ReAct loop, native tool calling, budgeted</span>
+    <span class="sub">step 2 · execution policies, approvals, one ReAct loop</span>
+    <span class="sub grow" id="meta"></span>
   </header>
 
   <div class="card">
     <form id="run-form">
-      <textarea id="task" placeholder="Ask something, e.g. What is 21 * 2? Then read notes.txt and count its words."></textarea>
+      <textarea id="task" placeholder="Ask something, e.g. Read notes.txt and write a summary to summary.txt."></textarea>
       <div class="row">
+        <label class="sub" for="policy">policy</label>
+        <select id="policy" title="Execution policy for this run"></select>
         <button id="run" class="primary" type="submit">Run</button>
         <button id="cancel" type="button" disabled>Cancel</button>
-        <span id="status" class="status">idle</span>
+        <span id="status" class="status grow">idle</span>
       </div>
-      <p class="hint">The agent runs in the server process. Tool calls and model turns stream below via SSE.</p>
+      <p class="hint">The agent runs in the server process. Tool calls, policy decisions and approval requests stream below via SSE.</p>
     </form>
   </div>
 
@@ -75,6 +87,7 @@
 const els = {
   form: document.getElementById("run-form"),
   task: document.getElementById("task"),
+  policy: document.getElementById("policy"),
   run: document.getElementById("run"),
   cancel: document.getElementById("cancel"),
   status: document.getElementById("status"),
@@ -85,9 +98,28 @@ const els = {
 let activeRun = null;
 let source = null;
 
+Promise.all([
+  fetch("/api/config").then((r) => r.json()),
+  fetch("/api/policies").then((r) => r.json()),
+])
+  .then(([cfg, pol]) => {
+    document.getElementById("meta").textContent =
+      `${cfg.model} · key ${cfg.api_key_set ? "set" : "missing"}`;
+    els.policy.innerHTML = "";
+    for (const p of pol.policies) {
+      const opt = document.createElement("option");
+      opt.value = p.name;
+      opt.textContent = `${p.name} (${p.default})`;
+      opt.title = p.description;
+      if (p.name === cfg.policy) opt.selected = true;
+      els.policy.appendChild(opt);
+    }
+  })
+  .catch(() => {});
+
 function setStatus(text, cls = "") {
   els.status.textContent = text;
-  els.status.className = "status " + cls;
+  els.status.className = "status grow " + cls;
 }
 
 function addEvent(type, data) {
@@ -105,6 +137,12 @@ function addEvent(type, data) {
   } else if (type === "tool_finished") {
     div.classList.add("tool");
     body = (data.is_error ? "error: " : "") + data.preview;
+  } else if (type === "policy_decision") {
+    div.classList.add("policy");
+    body = `${data.decision} ${data.tool}: ${data.reason}`;
+  } else if (type === "approval_unavailable") {
+    div.classList.add("policy", "bad");
+    body = `${data.tool}: ${data.reason}`;
   } else {
     body = JSON.stringify(data, null, 2);
   }
@@ -112,6 +150,54 @@ function addEvent(type, data) {
   div.appendChild(pre);
   els.events.appendChild(div);
   window.scrollTo(0, document.body.scrollHeight);
+}
+
+function addApprovalCard(data) {
+  const div = document.createElement("div");
+  div.className = "ev approval";
+  div.dataset.approval = data.approval_id;
+  const tag = document.createElement("div");
+  tag.className = "tag";
+  tag.textContent = "approval requested";
+  div.appendChild(tag);
+  const pre = document.createElement("pre");
+  pre.textContent = `${data.tool}(${JSON.stringify(data.args)})\nreason: ${data.reason}\ntimeout: ${data.timeout_s}s`;
+  div.appendChild(pre);
+  const row = document.createElement("div");
+  row.className = "row";
+  row.style.marginTop = "6px";
+  const approve = document.createElement("button");
+  approve.className = "small primary";
+  approve.textContent = "Approve";
+  approve.onclick = () => decideApproval(data.approval_id, true);
+  const deny = document.createElement("button");
+  deny.className = "small";
+  deny.textContent = "Deny";
+  deny.onclick = () => decideApproval(data.approval_id, false);
+  row.append(approve, deny);
+  div.appendChild(row);
+  els.events.appendChild(div);
+  window.scrollTo(0, document.body.scrollHeight);
+}
+
+function resolveApprovalCard(approvalId, approved, by) {
+  const card = els.events.querySelector(`[data-approval="${approvalId}"]`);
+  if (!card) return;
+  for (const button of card.querySelectorAll("button")) button.disabled = true;
+  const note = document.createElement("pre");
+  note.textContent = approved ? `approved by ${by}` : `denied by ${by}`;
+  card.appendChild(note);
+}
+
+async function decideApproval(approvalId, approved) {
+  if (!activeRun) return;
+  try {
+    await fetch(`/api/runs/${activeRun}/approvals/${approvalId}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ approved }),
+    });
+  } catch { /* the SSE resolution still arrives if the request landed */ }
 }
 
 function finish(reason, answer) {
@@ -141,7 +227,7 @@ els.form.addEventListener("submit", async (e) => {
     const res = await fetch("/api/runs", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ task }),
+      body: JSON.stringify({ task, policy: els.policy.value || undefined }),
     });
     if (!res.ok) {
       const detail = await res.json().catch(() => ({}));
@@ -158,21 +244,31 @@ els.form.addEventListener("submit", async (e) => {
   }
 });
 
+els.cancel.addEventListener("click", async () => {
+  if (!activeRun) return;
+  await fetch(`/api/runs/${activeRun}/cancel`, { method: "POST" }).catch(() => {});
+});
+
 function connect(runId) {
   closeSource();
   source = new EventSource(`/api/runs/${runId}/events`);
   let sawFinish = false;
-  const handle = (type, data) => {
-    if (type === "run_finished") { sawFinish = true; finish(data.reason, data.answer); return; }
-    addEvent(type, data);
-  };
-  for (const type of ["run_started", "model_requested", "assistant_turn", "tool_started", "tool_finished"]) {
+  const listen = (type, handler) => {
     source.addEventListener(type, (ev) => {
-      try { addEvent(type, JSON.parse(ev.data)); } catch { /* ignore */ }
+      try { handler(JSON.parse(ev.data)); } catch { /* ignore */ }
     });
+  };
+  for (const type of [
+    "run_started", "model_requested", "assistant_turn",
+    "policy_decision", "approval_unavailable", "tool_started", "tool_finished",
+  ]) {
+    listen(type, (data) => addEvent(type, data));
   }
-  source.addEventListener("run_finished", (ev) => {
-    try { handle("run_finished", JSON.parse(ev.data)); } catch { /* ignore */ }
+  listen("approval_requested", (data) => addApprovalCard(data));
+  listen("approval_resolved", (data) => resolveApprovalCard(data.approval_id, data.approved, data.by));
+  listen("run_finished", (data) => {
+    sawFinish = true;
+    finish(data.reason, data.answer);
     closeSource();
   });
   source.onerror = () => {
@@ -188,17 +284,6 @@ function connect(runId) {
     }
   };
 }
-
-els.cancel.addEventListener("click", async () => {
-  if (!activeRun) return;
-  els.cancel.disabled = true;
-  setStatus("cancelling…");
-  try {
-    await fetch(`/api/runs/${activeRun}/cancel`, { method: "POST" });
-  } catch {
-    setStatus("cancel failed", "bad");
-  }
-});
 </script>
 </body>
 </html>

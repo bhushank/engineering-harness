@@ -1,6 +1,7 @@
 # Step 1 — Plan: The Basic ReAct Loop (Python + Web UI)
 
-Status: implemented — see README for usage, tests (`uv run pytest`) and the retrospective.
+Status: implemented and verified offline (67 tests, ruff clean); M8 live smoke and the
+type-check gate are open — see [the retrospective](step-01-retro.md).
 Scope: the engine only — one model, a handful of tools, one loop, one browser view.
 Runtime: Python 3.14 (`uv`-managed), FastAPI + SSE, no frontend build step.
 
@@ -348,6 +349,9 @@ Each milestone ends in something runnable and verified. Don't start M4 before M1
   screenshot of the web timeline.
 - **Done when:** the retro answers "what did the harness do that the prompt could not?"
 
+> Status: the retro exists ([step-01-retro.md](step-01-retro.md)), but the three live tasks and
+> the screenshot are still owed — this sandbox has no outbound HTTPS (see the retro).
+
 Total ≈ 8 focused hours, spread over as many sessions as you like.
 
 ---
@@ -358,7 +362,7 @@ Total ≈ 8 focused hours, spread over as many sessions as you like.
 
 | Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/api/runs` | body `{"task": "...", "max_steps": 8}` → `202 {"run_id": "..."}`; starts the loop as a task |
+| `POST` | `/api/runs` | body `{"task": "...", "max_steps": 8}` → `202 {"run_id": "..."}`; starts the loop as a task (`max_steps` optional per run) |
 | `GET` | `/api/runs/{id}/events` | SSE stream; replays current events, then live ones, then closes on finish |
 | `GET` | `/api/runs/{id}` | snapshot: status, steps, answer, reason, token counts |
 | `POST` | `/api/runs/{id}/cancel` | cooperative cancel (sets the task's `CancelledError`) |
@@ -420,19 +424,23 @@ network.
 
 A reviewer should be able to check every line:
 
-- [ ] `uv run pytest` passes fully offline; no test touches the network.
-- [ ] `uv run ruff check .` and `uv run mypy src` (or pyright) are clean.
-- [ ] A task requiring two different tools completes end-to-end in one `run()`.
-- [ ] Every `StopReason` is reachable and has a test.
-- [ ] Tool failures and malformed args surface as observations, never as crashes.
-- [ ] No tool output enters the transcript untruncated.
-- [ ] Transcript JSONL round-trips; a run can be replayed.
-- [ ] Ctrl-C mid-run exits cleanly and leaves a parseable transcript.
-- [ ] `read_file` cannot escape the workspace (`../../etc/passwd` style paths rejected).
-- [ ] Browser: start a task at `http://127.0.0.1:8765`, watch the timeline stream, see the
-      same final answer and stop reason the CLI reports.
-- [ ] Reloading the page mid-run does not lose the timeline.
-- [ ] README documents: setup (`uv sync`), env vars, one CLI run, one UI run.
+- [x] `uv run pytest` passes fully offline; no test touches the network. (67 tests)
+- [ ] `uv run ruff check .` and `uv run mypy src` (or pyright) are clean. — ruff ✓; the
+      type-check half is **unverified**: no checker/package index is reachable offline.
+- [x] A task requiring two different tools completes end-to-end in one `run()`
+      (`read_file → calculator → answer`, offline). Live variant pending M8.
+- [x] Every `StopReason` is reachable and has a test.
+- [x] Tool failures and malformed args surface as observations, never as crashes.
+- [x] No tool output enters the transcript untruncated.
+- [x] Transcript JSONL round-trips; a run can be replayed.
+- [x] Ctrl-C / cancellation mid-tool exits cleanly and leaves a parseable transcript.
+- [x] `read_file` cannot escape the workspace (`../../etc/passwd` style paths rejected).
+- [ ] Browser: start a task at `http://127.0.0.1:8000`, watch the timeline stream, see the
+      same final answer and stop reason the CLI reports. — ASGI-level SSE tests pass; the
+      live browser check is owed (no model egress here).
+- [x] Reloading the page mid-run does not lose the timeline (SSE replays from the store;
+      covered by the replay test).
+- [x] README documents: setup (`uv sync --extra dev`), env vars, one CLI run, one UI run.
 
 ---
 

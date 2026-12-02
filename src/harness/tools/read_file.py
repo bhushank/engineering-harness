@@ -24,6 +24,7 @@ class ReadFile:
         "workspace root and may not escape it."
     )
     args_model = ReadFileArgs
+    risk = "read"
 
     async def run(self, args: ReadFileArgs, ctx: ToolContext) -> ToolResult:
         root = ctx.cwd.resolve()

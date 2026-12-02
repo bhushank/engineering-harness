@@ -19,6 +19,14 @@ from harness.events import Event
 from harness.loop.agent_loop import AgentLoop, LoopResult
 from harness.loop.types import ModelClient, ModelError
 from harness.model.openai_compat import OpenAIClient
+from harness.policy import (
+    ApprovalOutcome,
+    ApprovalRequest,
+    Policy,
+    PolicyError,
+    describe_builtins,
+    resolve_policy,
+)
 from harness.tools import default_registry
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -26,25 +34,46 @@ STATIC_DIR = Path(__file__).parent / "static"
 
 class StartRunRequest(BaseModel):
     task: str = Field(min_length=1, max_length=20_000)
+    max_steps: int | None = Field(default=None, ge=1, le=100)
+    policy: str | None = Field(default=None, description="Built-in policy name.")
+
+
+class ApprovalDecision(BaseModel):
+    approved: bool
 
 
 @dataclass
 class Run:
     run_id: str
     task: str
+    policy: str = "auto"
     events: list[Event] = field(default_factory=list)
     result: LoopResult | None = None
     error: str | None = None
     status: str = "running"
     handle: asyncio.Task[None] | None = None
+    pending: dict[str, tuple[asyncio.Future[ApprovalOutcome], ApprovalRequest]] = field(
+        default_factory=dict
+    )
 
     def snapshot(self) -> dict[str, Any]:
         data: dict[str, Any] = {
             "run_id": self.run_id,
             "task": self.task,
+            "policy": self.policy,
             "status": self.status,
             "error": self.error,
             "events": [event.to_dict() for event in self.events],
+            "pending_approvals": [
+                {
+                    "approval_id": approval_id,
+                    "tool": request.tool,
+                    "args": request.args,
+                    "reason": request.reason,
+                }
+                for approval_id, (future, request) in self.pending.items()
+                if not future.done()
+            ],
         }
         if self.result is not None:
             data.update(
@@ -58,6 +87,21 @@ class Run:
                 }
             )
         return data
+
+
+class _WebApprover:
+    """Bridges the loop's Approver protocol to HTTP decisions."""
+
+    def __init__(self, run: Run) -> None:
+        self.run = run
+
+    async def request(self, request: ApprovalRequest) -> ApprovalOutcome:
+        future: asyncio.Future[ApprovalOutcome] = asyncio.get_running_loop().create_future()
+        self.run.pending[request.approval_id] = (future, request)
+        try:
+            return await future
+        finally:
+            self.run.pending.pop(request.approval_id, None)
 
 
 class RunStore:
@@ -76,24 +120,37 @@ class RunStore:
             raise HTTPException(status_code=404, detail=f"Unknown run {run_id!r}")
         return run
 
-    def start(self, task: str) -> Run:
-        run = Run(run_id=uuid.uuid4().hex[:12], task=task)
+    def start(
+        self,
+        task: str,
+        *,
+        max_steps: int | None = None,
+        policy: Policy | None = None,
+    ) -> Run:
+        policy_name = policy.name if policy is not None else self.config.policy
+        run = Run(run_id=uuid.uuid4().hex[:12], task=task, policy=policy_name)
         self.runs[run.run_id] = run
-        run.handle = asyncio.create_task(self._execute(run))
+        updates: dict[str, object] = {"policy": policy_name}
+        if max_steps is not None:
+            updates["max_steps"] = max_steps
+        cfg = self.config.model_copy(update=updates)
+        run.handle = asyncio.create_task(self._execute(run, cfg, policy))
         return run
 
-    async def _execute(self, run: Run) -> None:
+    async def _execute(self, run: Run, cfg: Config, policy: Policy | None) -> None:
         try:
             model = (
-                self.model_factory(self.config)
+                self.model_factory(cfg)
                 if self.model_factory is not None
-                else OpenAIClient.from_config(self.config)
+                else OpenAIClient.from_config(cfg)
             )
             loop = AgentLoop(
                 model=model,
                 tools=default_registry(),
-                config=self.config,
+                config=cfg,
                 event_sinks=(run.events.append,),
+                policy=policy,
+                approver=_WebApprover(run),
             )
             run.result = await loop.run(run.task, run_id=run.run_id)
         except asyncio.CancelledError:
@@ -114,9 +171,22 @@ class RunStore:
             run.handle.cancel()
         return run
 
+    def resolve_approval(self, run_id: str, approval_id: str, approved: bool) -> ApprovalOutcome:
+        run = self.get(run_id)
+        entry = run.pending.get(approval_id)
+        if entry is None:
+            raise HTTPException(status_code=404, detail=f"Unknown approval {approval_id!r}")
+        future, _request = entry
+        outcome = ApprovalOutcome(approved=approved, by="human")
+        if not future.done():
+            future.set_result(outcome)
+        return outcome
 
-def _sse(event: Event) -> str:
-    payload = json.dumps(event.data, ensure_ascii=False)
+
+def _sse(event: Event, *, seq: int, run_id: str) -> str:
+    payload = json.dumps(
+        {"seq": seq, "run_id": run_id, "ts": event.at, **event.data}, ensure_ascii=False
+    )
     return f"event: {event.type}\ndata: {payload}\n\n"
 
 
@@ -125,11 +195,17 @@ async def _event_stream(run: Run, request: Request) -> AsyncIterator[str]:
     yield "retry: 1000\n\n"
     while True:
         while sent < len(run.events):
-            yield _sse(run.events[sent])
+            yield _sse(run.events[sent], seq=sent, run_id=run.run_id)
             sent += 1
         if run.status != "running" and sent >= len(run.events):
             return
         if await request.is_disconnected():
+            if run.status == "running" and run.handle is not None:
+                run.handle.cancel()
+                try:
+                    await run.handle
+                except asyncio.CancelledError:
+                    pass
             return
         await asyncio.sleep(0.05)
 
@@ -143,14 +219,33 @@ def create_app(
     app = FastAPI(title="harness", version="0.1.0")
     app.state.store = store
 
-    @app.post("/api/runs")
+    @app.get("/api/config")
+    async def get_config() -> dict[str, Any]:
+        return {
+            "model": cfg.model,
+            "base_url": cfg.base_url,
+            "api_key_set": cfg.has_api_key,
+            "policy": cfg.policy,
+        }
+
+    @app.get("/api/policies")
+    async def get_policies() -> dict[str, Any]:
+        return {"policies": describe_builtins(), "default": cfg.policy}
+
+    @app.post("/api/runs", status_code=202)
     async def start_run(body: StartRunRequest) -> dict[str, str]:
         if store.model_factory is None and not cfg.has_api_key:
             raise HTTPException(
                 status_code=400,
                 detail="No API key found. Set AGENT_API_KEY or OPENAI_API_KEY.",
             )
-        run = store.start(body.task)
+        policy: Policy | None = None
+        if body.policy:
+            try:
+                policy = resolve_policy(body.policy)
+            except PolicyError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        run = store.start(body.task, max_steps=body.max_steps, policy=policy)
         return {"run_id": run.run_id}
 
     @app.get("/api/runs/{run_id}")
@@ -170,6 +265,17 @@ def create_app(
     async def cancel_run(run_id: str) -> dict[str, Any]:
         run = store.cancel(run_id)
         return {"run_id": run.run_id, "status": run.status}
+
+    @app.post("/api/runs/{run_id}/approvals/{approval_id}")
+    async def decide_approval(
+        run_id: str, approval_id: str, body: ApprovalDecision
+    ) -> dict[str, Any]:
+        outcome = store.resolve_approval(run_id, approval_id, body.approved)
+        return {
+            "run_id": run_id,
+            "approval_id": approval_id,
+            "approved": outcome.approved,
+        }
 
     @app.get("/", response_class=FileResponse)
     async def index() -> FileResponse:

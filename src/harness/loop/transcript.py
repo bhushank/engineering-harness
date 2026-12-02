@@ -29,7 +29,16 @@ class TranscriptFile:
 class Recorder:
     """Writes lines as they happen so a Ctrl-C still leaves a readable file."""
 
-    def __init__(self, path: Path, *, run_id: str, task: str, model: str, system: str) -> None:
+    def __init__(
+        self,
+        path: Path,
+        *,
+        run_id: str,
+        task: str,
+        model: str,
+        system: str,
+        policy: str = "auto",
+    ) -> None:
         self.path = path
         self._fh: TextIO = path.open("w", encoding="utf-8")
         self._write(
@@ -39,6 +48,7 @@ class Recorder:
                 "task": task,
                 "model": model,
                 "system": system,
+                "policy": policy,
                 "started_at": time.time(),
             }
         )
@@ -95,10 +105,27 @@ def read_transcript(path: Path) -> TranscriptFile:
     return tf
 
 
+def _render_policy_events(events: list[dict[str, Any]]) -> list[str]:
+    lines: list[str] = []
+    for event in events:
+        name = event.get("event")
+        if name == "policy_decision" and event.get("decision") != "allow":
+            lines.append(f"policy: {event['decision']} {event['tool']}: {event['reason']}")
+        elif name == "approval_requested":
+            lines.append(f"approval requested: {event['tool']} ({event['reason']})")
+        elif name == "approval_resolved":
+            verb = "approved" if event.get("approved") else "denied"
+            lines.append(f"approval {verb} by {event.get('by')}")
+        elif name == "approval_unavailable":
+            lines.append(f"approval unavailable: {event['tool']} ({event['reason']})")
+    return lines
+
+
 def render_replay(tf: TranscriptFile) -> str:
     meta = tf.meta
     lines = [
-        f"run {meta.get('run_id', '?')}  model={meta.get('model', '?')}",
+        f"run {meta.get('run_id', '?')}  model={meta.get('model', '?')}  "
+        f"policy={meta.get('policy', 'auto')}",
         f"task: {meta.get('task', '')}",
         "",
     ]
@@ -111,6 +138,10 @@ def render_replay(tf: TranscriptFile) -> str:
         elif message.role == "tool":
             mark = "[error] " if message.is_error else ""
             lines.append(f"  <- {mark}{(message.content or '').strip()}")
+    policy_lines = _render_policy_events(tf.events)
+    if policy_lines:
+        lines.append("")
+        lines.extend(policy_lines)
     lines.append("")
     if tf.result:
         lines.append(f"answer: {tf.result.get('answer')}")

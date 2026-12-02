@@ -1,4 +1,8 @@
-"""Typed configuration, read once from the environment."""
+"""Typed configuration, read once from the environment.
+
+The CLI calls :func:`load_dotenv` first, so a `.env` file works out of the box
+while shell exports still take precedence.
+"""
 
 from __future__ import annotations
 
@@ -9,6 +13,9 @@ from pydantic import BaseModel, Field
 
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_MODEL = "gpt-4.1-mini"
+
+DEEPSEEK_BASE_URL = "https://api.deepseek.com/v1"
+DEEPSEEK_MODEL = "deepseek-chat"
 
 DEFAULT_SYSTEM = """\
 You are a compact ReAct agent running inside a harness.
@@ -32,6 +39,26 @@ def _env_float(name: str, default: float) -> float:
     return float(raw) if raw else default
 
 
+def load_dotenv(path: str | Path = ".env") -> None:
+    """Load ``KEY=VALUE`` lines from a dotenv file into the environment.
+
+    Existing environment variables always win, so a shell export overrides the
+    file. Missing files are ignored. No dependency needed for this much syntax.
+    """
+    env_path = Path(path)
+    if not env_path.is_file():
+        return
+    for raw in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
 class Config(BaseModel):
     """Everything the harness needs to know, in one object."""
 
@@ -45,6 +72,8 @@ class Config(BaseModel):
     max_seconds: float = Field(default=120.0, gt=0)
 
     tool_output_chars: int = Field(default=4_000, ge=200)
+    policy: str = "auto"
+    approval_timeout_s: float = Field(default=60.0, gt=0)
     workspace: Path = Field(default_factory=Path.cwd)
 
     @classmethod
@@ -52,11 +81,17 @@ class Config(BaseModel):
         return cls(
             model=os.environ.get("AGENT_MODEL", DEFAULT_MODEL),
             base_url=os.environ.get("AGENT_BASE_URL", DEFAULT_BASE_URL).rstrip("/"),
-            api_key=os.environ.get("AGENT_API_KEY") or os.environ.get("OPENAI_API_KEY", ""),
+            api_key=(
+                os.environ.get("AGENT_API_KEY")
+                or os.environ.get("OPENAI_API_KEY")
+                or os.environ.get("DEEPSEEK_API_KEY", "")
+            ),
             max_steps=_env_int("AGENT_MAX_STEPS", 8),
             max_tokens=_env_int("AGENT_MAX_TOKENS", 20_000),
             max_seconds=_env_float("AGENT_MAX_SECONDS", 120.0),
             tool_output_chars=_env_int("AGENT_TOOL_OUTPUT_CHARS", 4_000),
+            policy=os.environ.get("AGENT_POLICY", "auto"),
+            approval_timeout_s=_env_float("AGENT_APPROVAL_TIMEOUT", 60.0),
             workspace=workspace or Path.cwd(),
         )
 

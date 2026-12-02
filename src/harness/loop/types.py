@@ -12,6 +12,8 @@ from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel
 
+from harness.policy.types import ToolRisk
+
 Role = Literal["system", "user", "assistant", "tool"]
 StopReason = Literal[
     "final_answer",
@@ -127,5 +129,6 @@ class Tool(Protocol):
     name: str
     description: str
     args_model: type[BaseModel]
+    risk: ToolRisk
 
     async def run(self, args: Any, ctx: ToolContext) -> ToolResult: ...

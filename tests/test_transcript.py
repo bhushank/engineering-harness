@@ -85,8 +85,9 @@ async def test_format_timeline_shows_turns_and_tools(tmp_path: Path) -> None:
     assert "assistant: 4" in text
 
 
-def test_cli_without_api_key(monkeypatch, capsys) -> None:
-    monkeypatch.delenv("AGENT_API_KEY", raising=False)
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+def test_cli_without_api_key(monkeypatch, capsys, tmp_path: Path) -> None:
+    monkeypatch.chdir(tmp_path)
+    for name in ("AGENT_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
     assert main(["do something"]) == 2
     assert "No API key found" in capsys.readouterr().err

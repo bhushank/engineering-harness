@@ -4,12 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
+
+from pydantic import BaseModel
 
 from harness.config import Config
 from harness.loop.agent_loop import AgentLoop
-from harness.loop.types import AssistantTurn, ModelError, ToolCall
+from harness.loop.transcript import Recorder, read_transcript
+from harness.loop.types import AssistantTurn, ModelError, ToolCall, ToolResult
 from harness.model.scripted import ScriptedModel
+from harness.policy.presets import GUARDED, PLAN, READ_ONLY
+from harness.policy.types import ApprovalOutcome, ApprovalRequest, Policy
 from harness.tools import default_registry
+from harness.tools.registry import ToolRegistry
 
 
 def call(name: str = "calculator", call_id: str = "call_1", **args: object) -> ToolCall:
@@ -22,9 +29,35 @@ def assistant(
     return AssistantTurn(content=content, tool_calls=calls, **kwargs)  # type: ignore[arg-type]
 
 
-def make(turns: list[AssistantTurn], **cfg_overrides: object) -> AgentLoop:
+def make(
+    turns: list[AssistantTurn],
+    *,
+    policy: Policy | None = None,
+    approver: object | None = None,
+    **cfg_overrides: object,
+) -> AgentLoop:
     cfg = Config(model="scripted", api_key="test", **cfg_overrides)  # type: ignore[arg-type]
-    return AgentLoop(model=ScriptedModel(turns), tools=default_registry(), config=cfg)
+    return AgentLoop(
+        model=ScriptedModel(turns),
+        tools=default_registry(),
+        config=cfg,
+        policy=policy,
+        approver=approver,  # type: ignore[arg-type]
+    )
+
+
+class FakeApprover:
+    def __init__(self, approved: bool = True, by: str = "human", delay: float = 0.0) -> None:
+        self.approved = approved
+        self.by = by
+        self.delay = delay
+        self.requests: list[ApprovalRequest] = []
+
+    async def request(self, request: ApprovalRequest) -> ApprovalOutcome:
+        self.requests.append(request)
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        return ApprovalOutcome(approved=self.approved, by=self.by)
 
 
 async def test_direct_answer() -> None:
@@ -244,3 +277,203 @@ async def test_system_prompt_is_passed() -> None:
     loop = AgentLoop(model=model, tools=default_registry(), config=cfg)
     await loop.run("hi")
     assert model.requests[0]["system"] == "be terse"
+
+
+async def test_two_calls_in_one_turn() -> None:
+    loop = make(
+        [
+            assistant(
+                calls=(
+                    call(expression="2 + 2", call_id="a"),
+                    call(expression="3 + 3", call_id="b"),
+                ),
+                stop_reason="tool_calls",
+            ),
+            assistant("done"),
+        ]
+    )
+    result = await loop.run("two calls")
+    tools = [m for m in result.transcript if m.role == "tool"]
+    assert [t.tool_call_id for t in tools] == ["a", "b"]
+    assert [t.content for t in tools] == ["4", "6"]
+    started = [e.data["call_id"] for e in result.events if e.type == "tool_started"]
+    assert started == ["a", "b"]
+
+
+async def test_two_tools_end_to_end(tmp_path: Path) -> None:
+    (tmp_path / "numbers.txt").write_text("41", encoding="utf-8")
+    loop = make(
+        [
+            assistant(
+                calls=(call(name="read_file", call_id="r1", path="numbers.txt"),),
+                stop_reason="tool_calls",
+            ),
+            assistant(calls=(call(expression="41 + 1", call_id="c1"),), stop_reason="tool_calls"),
+            assistant("42"),
+        ],
+        workspace=tmp_path,
+    )
+    result = await loop.run("read a file, then add one")
+
+    assert result.reason == "final_answer"
+    assert result.answer == "42"
+    tools = [m for m in result.transcript if m.role == "tool"]
+    assert [t.content for t in tools] == ["41", "42"]
+
+
+async def test_cancel_mid_tool_leaves_parseable_transcript(tmp_path: Path) -> None:
+    class NoArgs(BaseModel):
+        pass
+
+    class SlowTool:
+        name = "slow"
+        description = "Sleeps long enough to cancel mid-tool."
+        args_model = NoArgs
+
+        async def run(self, args: object, ctx: object) -> ToolResult:
+            await asyncio.sleep(10)
+            return ToolResult("done")
+
+    registry = ToolRegistry()
+    registry.add(SlowTool())
+    path = tmp_path / "run.jsonl"
+    recorder = Recorder(path, run_id="r1", task="t", model="scripted", system="s")
+    loop = AgentLoop(
+        model=ScriptedModel(
+            [assistant(calls=(call(name="slow", call_id="c1"),), stop_reason="tool_calls")]
+        ),
+        tools=registry,
+        config=Config(model="scripted", api_key="k"),
+        event_sinks=(recorder.on_event,),
+    )
+    task = asyncio.create_task(loop.run("t", run_id="r1", on_message=recorder.on_message))
+    await asyncio.sleep(0.1)
+    task.cancel()
+    result = await task
+    recorder.finish(result)
+
+    tf = read_transcript(path)
+    assert tf.result is not None
+    assert tf.result["reason"] == "cancelled"
+    assert any(event["event"] == "tool_started" for event in tf.events)
+
+
+def write_call(call_id: str = "call_w", path: str = "out.txt", content: str = "hello") -> ToolCall:
+    return call(name="write_file", call_id=call_id, path=path, content=content)
+
+
+async def test_policy_deny_becomes_an_observation(tmp_path: Path) -> None:
+    loop = make(
+        [assistant(calls=(write_call(),), stop_reason="tool_calls"), assistant("understood")],
+        policy=READ_ONLY,
+        workspace=tmp_path,
+    )
+    result = await loop.run("write a file")
+
+    assert result.reason == "final_answer"
+    assert result.policy == "read-only"
+    observation = result.transcript[2]
+    assert observation.role == "tool" and observation.is_error
+    assert "denied write_file" in (observation.content or "")
+    assert not (tmp_path / "out.txt").exists()
+    types = [e.type for e in result.events]
+    assert "policy_decision" in types
+    assert "tool_started" not in types
+    finished = [e for e in result.events if e.type == "tool_finished"]
+    assert finished and finished[0].data["denied"] is True
+
+
+async def test_ask_without_approver_is_denied(tmp_path: Path) -> None:
+    loop = make(
+        [assistant(calls=(write_call(),), stop_reason="tool_calls"), assistant("ok")],
+        policy=GUARDED,
+        workspace=tmp_path,
+    )
+    result = await loop.run("write")
+    assert "approval unavailable" in (result.transcript[2].content or "")
+    types = [e.type for e in result.events]
+    assert "approval_unavailable" in types
+    assert "approval_requested" not in types
+    assert not (tmp_path / "out.txt").exists()
+
+
+async def test_ask_approved_runs_the_tool(tmp_path: Path) -> None:
+    approver = FakeApprover()
+    loop = make(
+        [assistant(calls=(write_call(),), stop_reason="tool_calls"), assistant("ok")],
+        policy=GUARDED,
+        approver=approver,
+        workspace=tmp_path,
+    )
+    result = await loop.run("write")
+
+    assert (tmp_path / "out.txt").read_text(encoding="utf-8") == "hello"
+    assert result.transcript[2].content == "wrote 5 bytes to out.txt"
+    assert approver.requests and approver.requests[0].tool == "write_file"
+    resolved = [e for e in result.events if e.type == "approval_resolved"]
+    assert resolved and resolved[0].data["approved"] is True
+
+
+async def test_ask_denied_by_approver(tmp_path: Path) -> None:
+    loop = make(
+        [assistant(calls=(write_call(),), stop_reason="tool_calls"), assistant("ok")],
+        policy=GUARDED,
+        approver=FakeApprover(approved=False, by="human"),
+        workspace=tmp_path,
+    )
+    result = await loop.run("write")
+    assert "approval denied by human" in (result.transcript[2].content or "")
+    assert not (tmp_path / "out.txt").exists()
+
+
+async def test_ask_timeout_is_a_denial(tmp_path: Path) -> None:
+    loop = make(
+        [assistant(calls=(write_call(),), stop_reason="tool_calls"), assistant("ok")],
+        policy=GUARDED,
+        approver=FakeApprover(delay=0.3),
+        approval_timeout_s=0.01,
+        workspace=tmp_path,
+    )
+    result = await loop.run("write")
+    assert "timed out" in (result.transcript[2].content or "")
+    assert not (tmp_path / "out.txt").exists()
+
+
+async def test_plan_policy_appends_a_system_suffix() -> None:
+    cfg = Config(model="scripted", api_key="test")
+    model = ScriptedModel([assistant("done")])
+    loop = AgentLoop(model=model, tools=default_registry(), config=cfg, policy=PLAN)
+    result = await loop.run("plan it")
+
+    assert result.policy == "plan"
+    assert PLAN.system_suffix.strip() in result.system
+    assert model.requests[0]["system"] == result.system
+
+
+async def test_auto_policy_stays_silent() -> None:
+    loop = make(
+        [
+            assistant(calls=(call(expression="1 + 1"),), stop_reason="tool_calls"),
+            assistant("2"),
+        ]
+    )
+    result = await loop.run("math")
+    assert result.policy == "auto"
+    assert "policy_decision" not in [e.type for e in result.events]
+    assert "approval_requested" not in [e.type for e in result.events]
+
+
+async def test_cancel_while_approval_pending(tmp_path: Path) -> None:
+    loop = make(
+        [assistant(calls=(write_call(),), stop_reason="tool_calls")],
+        policy=GUARDED,
+        approver=FakeApprover(delay=5.0),
+        workspace=tmp_path,
+    )
+    task = asyncio.create_task(loop.run("write"))
+    await asyncio.sleep(0.05)
+    task.cancel()
+    result = await task
+
+    assert result.reason == "cancelled"
+    assert not (tmp_path / "out.txt").exists()
