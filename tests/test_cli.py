@@ -145,3 +145,35 @@ def test_criteria_flag_and_file_are_mutually_exclusive() -> None:
 
     with pytest.raises(SystemExit):
         main(["--criteria", "a", "--criteria-file", "b.md", "do it"])
+
+
+def test_invalid_hooks_path_exits_2(monkeypatch, tmp_path: Path, capsys) -> None:
+    _wired(monkeypatch, [AssistantTurn(content="42")])
+    missing = tmp_path / "nope.toml"
+    assert main(["--hooks", str(missing), "do it"]) == 2
+    assert "hooks error" in capsys.readouterr().err
+
+
+def test_hooks_file_can_reject_the_turn(monkeypatch, tmp_path: Path, capsys) -> None:
+    hook = tmp_path / "reject.py"
+    hook.write_text(
+        "from harness.pipeline import reject\n\n"
+        "async def reject_all(call, next):\n"
+        "    return reject('no work today')\n",
+        encoding="utf-8",
+    )
+    config = tmp_path / "hooks.toml"
+    config.write_text(
+        f'[[hooks]]\nphase = "pre_step"\npath = "{hook.as_posix()}:reject_all"\n',
+        encoding="utf-8",
+    )
+    _wired(monkeypatch, [])
+    path = tmp_path / "run.jsonl"
+
+    code = main(["--hooks", str(config), "do it", "--transcript", str(path)])
+
+    assert code == 2
+    tf = read_transcript(path)
+    assert tf.result is not None
+    assert tf.result["reason"] == "rejected"
+    assert "rejected" in capsys.readouterr().out + capsys.readouterr().err

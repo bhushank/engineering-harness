@@ -13,6 +13,7 @@ one step at a time, following [Learn Harness Engineering](https://walkinglabs.gi
 - **Step 1 — Implementation: the loop, tools, CLI, and browser UI** (this README) — done
 - [Step 2 — Plan: Custom Execution Policies](docs/step-02-execution-policies-plan.md) — implemented (offline)
 - [Step 3 — Plan: Verification Loop (Generator / Evaluator)](docs/step-03-verification-loop-plan.md) — implemented (offline)
+- [Step 4 — Plan: Event Pipeline with Configurable Hooks](docs/step-04-event-pipeline-plan.md) — implemented (offline)
 
 ## Step 1: the ReAct loop
 
@@ -142,6 +143,41 @@ count against `AGENT_MAX_TOKENS`. The same model is used by default; `--evaluato
 picks a stronger judge. In the browser the answer panel shows a pass/fail verdict badge and the
 defects list.
 
+## Step 4: event pipeline with configurable hooks
+
+The loop now narrates the same sequence DSH does, and the three seams an operator normally
+patches are real extension points instead of code branches:
+
+```
+turn/start → user/message → step/start → agent/request → request/context
+           → assistant/message → tool/call → tools/pre-execute → tools/execute
+           → tools/post-execute → tool/result → step/end → turn/end
+```
+
+Hooks are ordinary `async def hook(call, next) -> result` functions, configured in TOML:
+
+```toml
+[[hooks]]
+phase = "pre_execute"                # pre_step | pre_execute | post_execute
+path = "examples/hooks/deny_secret_paths.py:deny_secret_paths"
+order = 20
+```
+
+```bash
+harness --hooks examples/hooks.toml "Read AGENTS.md and summarize the project."
+AGENT_HOOKS=examples/hooks.toml harness web     # same hooks behind the UI
+```
+
+- `pre_step` can reject the turn (stop reason `rejected`), override the system prompt, or inject
+  extra user messages.
+- `pre_execute` can allow, deny, ask, or rewrite tool args. The built-in policy is now a hook and
+  runs after user hooks; an `ask` still goes through the approval flow.
+- `post_execute` can keep, replace, block, or add context. Truncation is the built-in post hook.
+
+Every model request also logs `request/context` (exact system prompt + tool list), and the
+transcript reader upgrades step-1–3 flat event names, so old runs still replay. Hooks are trusted
+operator code: imported at startup, never from run input, no sandbox.
+
 ### Configuration
 
 All configuration is environment variables (see `src/harness/config.py`):
@@ -160,11 +196,12 @@ All configuration is environment variables (see `src/harness/config.py`):
 | `AGENT_VERIFY` | `false` | Run the evaluator before accepting the answer |
 | `AGENT_MAX_VERIFICATIONS` | `2` | Maximum evaluator rounds (1–10) |
 | `AGENT_EVALUATOR_MODEL` | — | Evaluator model (default: the generator's model) |
+| `AGENT_HOOKS` | — | Default `hooks.toml` for the CLI and web app |
 
 ### Stop reasons
 
 `final_answer`, `max_steps`, `budget_exhausted`, `loop_detected`, `cancelled`, `model_error`,
-`verification_failed`.
+`verification_failed`, `rejected`, `hook_error`.
 Exit codes: `0` answered, `1` errored (`model_error`), `2` stopped by a guardrail (including
 `verification_failed`); the web UI shows the reason on the run. `--max-steps N` overrides the
 budget for a single run. Policy denials add no stop reason: the run continues with the denial
@@ -184,10 +221,12 @@ src/harness/
   model/scripted.py       deterministic model for offline tests
   tools/                  calculator, read_file, write_file, registry, default_registry()
   verify/                 Evaluator contract, criteria parsing, strict JSON evaluator
+  pipeline/               hook phases, waterfall runner, TOML loader, built-in hooks
   web/app.py              FastAPI app + SSE endpoint + approval API
   web/static/index.html   no-build UI
-  cli.py                  `harness`, `harness web`, `--replay`, `--policy`, `--approve`, `--verify`
-tests/                    offline suite (134 tests), no network or API key needed
+  cli.py                  `harness`, `harness web`, `--replay`, `--policy`, `--approve`, `--verify`, `--hooks`
+examples/                 AGENTS.md injection, secret-path guard, redaction hooks + TOML
+tests/                    offline suite (158 tests), no network or API key needed
 ```
 
 ## Design decisions, briefly
@@ -207,6 +246,9 @@ tests/                    offline suite (134 tests), no network or API key neede
   prompt: the model cannot talk past a denial, and the same engine serves the CLI and the web.
 - **Generator and evaluator are separate roles**: the judge never sees the generator's system
   prompt, can quote evidence, and a malformed verdict is an error, not a pass.
+- **The loop is a fixed narrative with named seams**: policy, truncation, and observability
+  attach at `pre_step` / `pre_execute` / `post_execute` waterfalls; no Cordis registry, no
+  plugin runtime, just ordered async middleware.
 
 ## Tests
 
@@ -251,5 +293,6 @@ Where this is weak, and what step 2 should attack:
 ## Roadmap
 
 - [x] [Step 3 — verification loop](docs/step-03-verification-loop-plan.md): generator/evaluator, grounded acceptance criteria, bounded revisions.
-- Step 4: context management (compaction, retrieval, token accounting).
-- Step 5: harness primitives — skills, external state, sub-agents.
+- [x] [Step 4 — event pipeline](docs/step-04-event-pipeline-plan.md): DSH event vocabulary, three configurable hook seams, policy/truncation as built-ins.
+- Step 5: context management (compaction, retrieval, token accounting).
+- Step 6: harness primitives — skills, external state, sub-agents.

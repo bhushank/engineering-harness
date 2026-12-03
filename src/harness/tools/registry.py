@@ -36,7 +36,9 @@ class ToolRegistry:
             for tool in self._tools.values()
         ]
 
-    async def execute(self, call: ToolCall, ctx: ToolContext, max_chars: int) -> ToolResult:
+    async def execute(
+        self, call: ToolCall, ctx: ToolContext, max_chars: int | None = None
+    ) -> ToolResult:
         tool = self.get(call.name)
         if tool is None:
             known = ", ".join(sorted(self._tools)) or "none"
@@ -49,6 +51,8 @@ class ToolRegistry:
             result = await tool.run(args, ctx)
         except Exception as exc:  # noqa: BLE001 - tool failures are observations
             return ToolResult(f"{type(exc).__name__}: {exc}", True)
+        if max_chars is None:
+            return result
         return ToolResult(_truncate(result.content, max_chars), result.is_error)
 
 

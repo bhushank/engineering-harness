@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TextIO
 
+from harness.events import upgrade_event
 from harness.loop.types import Message
 
 
@@ -44,6 +45,8 @@ class Recorder:
         criteria: str = "",
     ) -> None:
         self.path = path
+        if path.parent and not path.parent.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
         self._fh: TextIO = path.open("w", encoding="utf-8")
         self._write(
             {
@@ -110,7 +113,7 @@ def read_transcript(path: Path) -> TranscriptFile:
         elif kind == "message":
             tf.messages.append(Message.from_dict(obj["message"]))
         elif kind == "event":
-            tf.events.append(obj["event"])
+            tf.events.append(upgrade_event(obj["event"]))
         elif kind == "result":
             tf.result = obj["result"]
     return tf
@@ -120,14 +123,15 @@ def _render_policy_events(events: list[dict[str, Any]]) -> list[str]:
     lines: list[str] = []
     for event in events:
         name = event.get("event")
-        if name == "policy_decision" and event.get("decision") != "allow":
-            lines.append(f"policy: {event['decision']} {event['tool']}: {event['reason']}")
-        elif name == "approval_requested":
+        if name == "hook/decision" and event.get("outcome") not in (None, "allow"):
+            outcome = event.get("outcome")
+            lines.append(f"policy: {outcome} {event.get('tool', '')}: {event.get('reason', '')}")
+        elif name == "approval/requested":
             lines.append(f"approval requested: {event['tool']} ({event['reason']})")
-        elif name == "approval_resolved":
+        elif name == "approval/resolved":
             verb = "approved" if event.get("approved") else "denied"
             lines.append(f"approval {verb} by {event.get('by')}")
-        elif name == "approval_unavailable":
+        elif name == "approval/unavailable":
             lines.append(f"approval unavailable: {event['tool']} ({event['reason']})")
     return lines
 
@@ -136,16 +140,16 @@ def _render_verification_events(events: list[dict[str, Any]]) -> list[str]:
     lines: list[str] = []
     for event in events:
         name = event.get("event")
-        if name == "verification_started":
+        if name == "verification/started":
             criteria = ", ".join(event.get("criteria") or [])
             lines.append(f"verification: round {event['round']} started ({criteria})")
-        elif name == "verification_result":
+        elif name == "verification/result":
             verdict = event.get("verdict")
             defects = "; ".join(event.get("defects") or [])
             suffix = f": {defects}" if defects else ""
             score = event.get("score")
             lines.append(f"verification: {verdict} (round {event['round']}, score {score}){suffix}")
-        elif name == "verification_feedback":
+        elif name == "verification/feedback":
             lines.append(
                 f"verification: feedback (round {event['round']}): {event.get('feedback')}"
             )

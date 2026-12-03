@@ -13,6 +13,7 @@ from harness.config import Config, load_dotenv
 from harness.loop.agent_loop import AgentLoop, LoopResult
 from harness.loop.transcript import Recorder, read_transcript, render_replay
 from harness.model.openai_compat import OpenAIClient
+from harness.pipeline import HookSet, PipelineError, load_hooks
 from harness.policy import Policy, PolicyError, describe_builtins, resolve_policy
 from harness.policy.console import ConsoleApprover
 from harness.tools import default_registry
@@ -50,6 +51,11 @@ def main(argv: list[str] | None = None) -> int:
         "--approve",
         action="store_true",
         help="Prompt on the terminal when a tool call asks for approval.",
+    )
+    parser.add_argument(
+        "--hooks",
+        metavar="PATH",
+        help="TOML hook configuration for the pre-step/pre-execute/post-execute seams.",
     )
     parser.add_argument(
         "--verify",
@@ -136,6 +142,15 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     cfg = cfg.model_copy(update=updates)
 
+    hooks: HookSet | None = None
+    hooks_path = args.hooks or cfg.hooks_file
+    if hooks_path:
+        try:
+            hooks = load_hooks(hooks_path)
+        except PipelineError as exc:
+            print(f"hooks error: {exc}", file=sys.stderr)
+            return 2
+
     if not cfg.has_api_key:
         print(
             "No API key found.\n"
@@ -155,6 +170,7 @@ def main(argv: list[str] | None = None) -> int:
                 ConsoleApprover() if args.approve else None,
                 criteria=criteria,
                 verify=verify,
+                hooks=hooks,
                 criteria_source=(
                     str(args.criteria_file)
                     if args.criteria_file is not None
@@ -216,6 +232,7 @@ async def _run(
     *,
     criteria: tuple = (),
     verify: bool = False,
+    hooks: HookSet | None = None,
     criteria_source: str = "",
 ) -> LoopResult:
     run_id = uuid.uuid4().hex[:12]
@@ -251,6 +268,7 @@ async def _run(
         approver=approver,
         evaluator=evaluator,
         criteria=criteria,
+        hooks=hooks,
     )
     try:
         result = await loop.run(
@@ -275,38 +293,39 @@ def format_timeline(result: LoopResult, *, verbose: bool = False) -> str:
     lines = [f"run {result.run_id}  model={result.model}"]
     for event in result.events:
         data = event.data
-        if event.type == "model_requested" and verbose:
+        if event.type == "agent/request" and verbose:
             lines.append(f"  model call {data['step']} ({data['message_count']} messages)")
-        elif event.type == "assistant_turn":
+        elif event.type == "assistant/message":
             step = data["step"]
             if data.get("content"):
                 lines.append(f"  step {step}  assistant: {data['content']}")
             for call in data.get("tool_calls") or []:
                 lines.append(f"  step {step}  call {call['name']} {call['args']}")
-        elif event.type == "policy_decision" and data.get("decision") != "allow":
+        elif event.type == "hook/decision" and data.get("outcome") not in (None, "allow"):
             lines.append(
-                f"  step {data['step']}  policy {data['decision']} {data['tool']}: {data['reason']}"
+                f"  step {data['step']}  hook {data['outcome']} {data.get('tool', '')}: "
+                f"{data.get('reason', '')}"
             )
-        elif event.type == "approval_requested":
+        elif event.type == "approval/requested":
             lines.append(
                 f"  step {data['step']}  approval requested for {data['tool']} ({data['reason']})"
             )
-        elif event.type == "approval_resolved":
+        elif event.type == "approval/resolved":
             mark = "approved" if data["approved"] else "denied"
             lines.append(f"  step {data['step']}  approval {mark} by {data['by']}")
-        elif event.type == "verification_started":
+        elif event.type == "verification/started":
             names = ", ".join(data.get("criteria") or [])
             lines.append(f"  verification {data['round']} started: {names}")
-        elif event.type == "verification_result":
+        elif event.type == "verification/result":
             defects = "; ".join(data.get("defects") or [])
             detail = f"  defects: {defects}" if (verbose and defects) else ""
             lines.append(
                 f"  verification {data['round']} verdict: {data['verdict']} "
                 f"(score {data['score']}){detail}"
             )
-        elif event.type == "verification_feedback":
+        elif event.type == "verification/feedback":
             lines.append(f"  verification {data['round']} feedback: {data['feedback']}")
-        elif event.type == "tool_finished":
+        elif event.type == "tool/result":
             mark = "error" if data.get("is_error") else "ok"
             preview = data.get("preview") or ""
             if not verbose:

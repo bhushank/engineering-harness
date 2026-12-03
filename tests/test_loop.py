@@ -97,14 +97,21 @@ async def test_tool_call_roundtrip() -> None:
 
     event_types = [e.type for e in result.events]
     assert event_types == [
-        "run_started",
-        "model_requested",
-        "assistant_turn",
-        "tool_started",
-        "tool_finished",
-        "model_requested",
-        "assistant_turn",
-        "run_finished",
+        "turn/start",
+        "user/message",
+        "step/start",
+        "agent/request",
+        "request/context",
+        "assistant/message",
+        "tool/call",
+        "tool/result",
+        "step/end",
+        "step/start",
+        "agent/request",
+        "request/context",
+        "assistant/message",
+        "step/end",
+        "turn/end",
     ]
     assert result.events[-1].data["reason"] == "final_answer"
 
@@ -138,7 +145,7 @@ async def test_tool_error_becomes_observation() -> None:
     assert observation.is_error is True
     assert "division by zero" in (observation.content or "")
     assert result.reason == "final_answer"
-    tool_finished = [e for e in result.events if e.type == "tool_finished"][0]
+    tool_finished = [e for e in result.events if e.type == "tool/result"][0]
     assert tool_finished.data["is_error"] is True
 
 
@@ -296,7 +303,7 @@ async def test_two_calls_in_one_turn() -> None:
     tools = [m for m in result.transcript if m.role == "tool"]
     assert [t.tool_call_id for t in tools] == ["a", "b"]
     assert [t.content for t in tools] == ["4", "6"]
-    started = [e.data["call_id"] for e in result.events if e.type == "tool_started"]
+    started = [e.data["call_id"] for e in result.events if e.type == "tool/call"]
     assert started == ["a", "b"]
 
 
@@ -355,7 +362,7 @@ async def test_cancel_mid_tool_leaves_parseable_transcript(tmp_path: Path) -> No
     tf = read_transcript(path)
     assert tf.result is not None
     assert tf.result["reason"] == "cancelled"
-    assert any(event["event"] == "tool_started" for event in tf.events)
+    assert any(event["event"] == "tool/call" for event in tf.events)
 
 
 def write_call(call_id: str = "call_w", path: str = "out.txt", content: str = "hello") -> ToolCall:
@@ -377,9 +384,8 @@ async def test_policy_deny_becomes_an_observation(tmp_path: Path) -> None:
     assert "denied write_file" in (observation.content or "")
     assert not (tmp_path / "out.txt").exists()
     types = [e.type for e in result.events]
-    assert "policy_decision" in types
-    assert "tool_started" not in types
-    finished = [e for e in result.events if e.type == "tool_finished"]
+    assert "hook/decision" in types
+    finished = [e for e in result.events if e.type == "tool/result"]
     assert finished and finished[0].data["denied"] is True
 
 
@@ -392,8 +398,8 @@ async def test_ask_without_approver_is_denied(tmp_path: Path) -> None:
     result = await loop.run("write")
     assert "approval unavailable" in (result.transcript[2].content or "")
     types = [e.type for e in result.events]
-    assert "approval_unavailable" in types
-    assert "approval_requested" not in types
+    assert "approval/unavailable" in types
+    assert "approval/requested" not in types
     assert not (tmp_path / "out.txt").exists()
 
 
@@ -410,7 +416,7 @@ async def test_ask_approved_runs_the_tool(tmp_path: Path) -> None:
     assert (tmp_path / "out.txt").read_text(encoding="utf-8") == "hello"
     assert result.transcript[2].content == "wrote 5 bytes to out.txt"
     assert approver.requests and approver.requests[0].tool == "write_file"
-    resolved = [e for e in result.events if e.type == "approval_resolved"]
+    resolved = [e for e in result.events if e.type == "approval/resolved"]
     assert resolved and resolved[0].data["approved"] is True
 
 
@@ -459,8 +465,8 @@ async def test_auto_policy_stays_silent() -> None:
     )
     result = await loop.run("math")
     assert result.policy == "auto"
-    assert "policy_decision" not in [e.type for e in result.events]
-    assert "approval_requested" not in [e.type for e in result.events]
+    assert "hook/decision" not in [e.type for e in result.events]
+    assert "approval/requested" not in [e.type for e in result.events]
 
 
 async def test_cancel_while_approval_pending(tmp_path: Path) -> None:

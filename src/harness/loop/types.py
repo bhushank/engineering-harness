@@ -23,6 +23,8 @@ StopReason = Literal[
     "cancelled",
     "model_error",
     "verification_failed",
+    "rejected",
+    "hook_error",
 ]
 
 StopReasonValue: tuple[str, ...] = (
@@ -33,6 +35,8 @@ StopReasonValue: tuple[str, ...] = (
     "cancelled",
     "model_error",
     "verification_failed",
+    "rejected",
+    "hook_error",
 )
 
 

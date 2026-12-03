@@ -230,3 +230,4 @@ __marimo__/
 pytest-tmp/
 .pytest-tmp/
 tmp-pytest/
+runs/

@@ -143,27 +143,27 @@ function addEvent(type, data) {
   div.appendChild(tag);
   const pre = document.createElement("pre");
   let body = "";
-  if (type === "assistant_turn") {
+  if (type === "assistant/message") {
     div.classList.add("assistant");
     body = (data.content || "(no text)") + (data.tool_calls?.length ? "\n→ " + data.tool_calls.map(c => c.name + " " + JSON.stringify(c.args)).join("\n→ ") : "");
-  } else if (type === "tool_finished") {
+  } else if (type === "tool/result") {
     div.classList.add("tool");
     body = (data.is_error ? "error: " : "") + data.preview;
-  } else if (type === "policy_decision") {
+  } else if (type === "hook/decision") {
     div.classList.add("policy");
-    body = `${data.decision} ${data.tool}: ${data.reason}`;
-  } else if (type === "verification_started") {
+    body = `${data.outcome} ${data.tool || ""}: ${data.reason}`;
+  } else if (type === "verification/started") {
     div.classList.add("policy");
     body = `round ${data.round} started · ${(data.criteria || []).join(", ")}`;
-  } else if (type === "verification_result") {
+  } else if (type === "verification/result") {
     div.classList.add("policy");
     const defects = (data.defects || []).length ? "\\ndefects: " + data.defects.join("; ") : "";
     body = `round ${data.round} → ${data.verdict} (score ${data.score})${defects}`;
     showVerdict(data);
-  } else if (type === "verification_feedback") {
+  } else if (type === "verification/feedback") {
     div.classList.add("policy");
     body = `round ${data.round} feedback: ${data.feedback}`;
-  } else if (type === "approval_unavailable") {
+  } else if (type === "approval/unavailable") {
     div.classList.add("policy", "bad");
     body = `${data.tool}: ${data.reason}`;
   } else {
@@ -295,15 +295,15 @@ function connect(runId) {
     });
   };
   for (const type of [
-    "run_started", "model_requested", "assistant_turn",
-    "policy_decision", "approval_unavailable", "tool_started", "tool_finished",
-    "verification_started", "verification_result", "verification_feedback",
+    "turn/start", "user/message", "agent/request", "assistant/message",
+    "hook/decision", "approval/unavailable", "tool/call", "tool/result",
+    "step/start", "step/end", "verification/started", "verification/result", "verification/feedback",
   ]) {
     listen(type, (data) => addEvent(type, data));
   }
-  listen("approval_requested", (data) => addApprovalCard(data));
-  listen("approval_resolved", (data) => resolveApprovalCard(data.approval_id, data.approved, data.by));
-  listen("run_finished", (data) => {
+  listen("approval/requested", (data) => addApprovalCard(data));
+  listen("approval/resolved", (data) => resolveApprovalCard(data.approval_id, data.approved, data.by));
+  listen("turn/end", (data) => {
     sawFinish = true;
     if (data.verdict) showVerdict({ verdict: data.verdict, score: "-", defects: [] });
     finish(data.reason, data.answer);

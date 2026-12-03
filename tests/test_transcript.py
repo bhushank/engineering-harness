@@ -91,3 +91,14 @@ def test_cli_without_api_key(monkeypatch, capsys, tmp_path: Path) -> None:
         monkeypatch.delenv(name, raising=False)
     assert main(["do something"]) == 2
     assert "No API key found" in capsys.readouterr().err
+
+
+def test_recorder_creates_missing_parent_directory(tmp_path: Path) -> None:
+    from harness.loop.transcript import Recorder, read_transcript
+
+    path = tmp_path / "nested" / "run.jsonl"
+    recorder = Recorder(path, run_id="r", task="t", model="m", system="s")
+    recorder.close()
+    transcript = read_transcript(path)
+    assert transcript.meta["run_id"] == "r"
+    assert transcript.meta["task"] == "t"

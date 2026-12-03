@@ -19,6 +19,7 @@ from harness.events import Event
 from harness.loop.agent_loop import AgentLoop, LoopResult
 from harness.loop.types import ModelClient, ModelError
 from harness.model.openai_compat import OpenAIClient
+from harness.pipeline import HookSet, PipelineError, describe_hooks, load_hooks
 from harness.policy import (
     ApprovalOutcome,
     ApprovalRequest,
@@ -87,6 +88,7 @@ class Run:
                 {
                     "answer": self.result.answer,
                     "reason": self.result.reason,
+                    "error": self.result.error or self.error,
                     "steps": self.result.steps,
                     "input_tokens": self.result.input_tokens,
                     "output_tokens": self.result.output_tokens,
@@ -135,10 +137,12 @@ class RunStore:
         config: Config,
         model_factory: Callable[[Config], ModelClient] | None = None,
         evaluator_factory: Callable[[Config], ModelClient] | None = None,
+        hooks: HookSet | None = None,
     ) -> None:
         self.config = config
         self.model_factory = model_factory
         self.evaluator_factory = evaluator_factory
+        self.hooks = hooks
         self.runs: dict[str, Run] = {}
 
     def get(self, run_id: str) -> Run:
@@ -199,17 +203,18 @@ class RunStore:
                 approver=_WebApprover(run),
                 evaluator=evaluator,
                 criteria=criteria,
+                hooks=self.hooks,
             )
             run.result = await loop.run(run.task, run_id=run.run_id)
         except asyncio.CancelledError:
             run.error = "cancelled"
-            run.events.append(Event("run_finished", {"reason": "cancelled", "error": "cancelled"}))
+            run.events.append(Event("turn/end", {"reason": "cancelled", "error": "cancelled"}))
         except ModelError as exc:
             run.error = str(exc)
-            run.events.append(Event("run_finished", {"reason": "model_error", "error": str(exc)}))
+            run.events.append(Event("turn/end", {"reason": "model_error", "error": str(exc)}))
         except Exception as exc:  # defensive: never leave a run half-open
             run.error = f"{type(exc).__name__}: {exc}"
-            run.events.append(Event("run_finished", {"reason": "model_error", "error": run.error}))
+            run.events.append(Event("turn/end", {"reason": "model_error", "error": run.error}))
         finally:
             run.status = "finished"
             if evaluator_client is not None and hasattr(evaluator_client, "aclose"):
@@ -264,11 +269,22 @@ def create_app(
     config: Config | None = None,
     model_factory: Callable[[Config], ModelClient] | None = None,
     evaluator_factory: Callable[[Config], ModelClient] | None = None,
+    hooks_path: str | None = None,
 ) -> FastAPI:
     cfg = config or Config.from_env()
-    store = RunStore(cfg, model_factory=model_factory, evaluator_factory=evaluator_factory)
+    hooks: HookSet | None = None
+    source = hooks_path or cfg.hooks_file
+    if source:
+        try:
+            hooks = load_hooks(source)
+        except PipelineError as exc:
+            raise RuntimeError(f"hooks error: {exc}") from exc
+    store = RunStore(
+        cfg, model_factory=model_factory, evaluator_factory=evaluator_factory, hooks=hooks
+    )
     app = FastAPI(title="harness", version="0.1.0")
     app.state.store = store
+    app.state.hooks = hooks
 
     @app.get("/api/config")
     async def get_config() -> dict[str, Any]:
@@ -277,6 +293,7 @@ def create_app(
             "base_url": cfg.base_url,
             "api_key_set": cfg.has_api_key,
             "policy": cfg.policy,
+            "hooks": describe_hooks(hooks) if hooks is not None else None,
         }
 
     @app.get("/api/policies")

@@ -132,17 +132,17 @@ def test_run_lifecycle_and_sse(client: TestClient) -> None:
     events = _parse_sse(stream.text)
 
     types = [name for name, _ in events]
-    assert types[0] == "run_started"
-    assert types[-1] == "run_finished"
-    assert "tool_finished" in types
-    assert "assistant_turn" in types
+    assert types[0] == "turn/start"
+    assert types[-1] == "turn/end"
+    assert "tool/result" in types
+    assert "assistant/message" in types
     assert events[-1][1]["reason"] == "final_answer"
     assert events[-1][1]["answer"] == "4"
     assert [data["seq"] for _, data in events] == list(range(len(events)))
     assert {data["run_id"] for _, data in events} == {run_id}
     assert all(isinstance(data["ts"], float) for _, data in events)
 
-    final_turn = [data for name, data in events if name == "assistant_turn"][-1]
+    final_turn = [data for name, data in events if name == "assistant/message"][-1]
     assert final_turn["content"] == "4"
 
 
@@ -161,7 +161,7 @@ def test_cancel_run() -> None:
     snap = _wait_done(client, run_id)
     assert snap["reason"] == "cancelled"
     types = [name for name, _ in _parse_sse(client.get(f"/api/runs/{run_id}/events").text)]
-    assert types[-1] == "run_finished"
+    assert types[-1] == "turn/end"
 
 
 def test_start_rejected_without_api_key() -> None:
@@ -267,8 +267,8 @@ def test_read_only_policy_denies_write(tmp_path) -> None:
     assert snap["reason"] == "final_answer"
     assert snap["policy"] == "read-only"
     assert not (tmp_path / "out.txt").exists()
-    decisions = [e for e in snap["events"] if e["event"] == "policy_decision"]
-    assert decisions and decisions[0]["decision"] == "deny"
+    decisions = [e for e in snap["events"] if e["event"] == "hook/decision"]
+    assert decisions and decisions[0]["outcome"] == "deny"
 
 
 def test_guarded_policy_approval_flow(tmp_path) -> None:
@@ -292,8 +292,8 @@ def test_guarded_policy_approval_flow(tmp_path) -> None:
         assert snap["reason"] == "final_answer"
         assert (tmp_path / "out.txt").read_text(encoding="utf-8") == "hello"
         types = [e["event"] for e in snap["events"]]
-        assert "approval_requested" in types
-        assert "approval_resolved" in types
+        assert "approval/requested" in types
+        assert "approval/resolved" in types
 
 
 def test_approval_denied(tmp_path) -> None:
@@ -308,7 +308,7 @@ def test_approval_denied(tmp_path) -> None:
         snap = _wait_done(client, run_id)
         assert snap["reason"] == "final_answer"
         assert not (tmp_path / "out.txt").exists()
-        tool_msgs = [m for m in snap["events"] if m["event"] == "tool_finished"]
+        tool_msgs = [m for m in snap["events"] if m["event"] == "tool/result"]
         assert tool_msgs and "approval denied by human" in tool_msgs[0]["preview"]
 
 
@@ -341,7 +341,7 @@ def test_verify_on_passes_first_round() -> None:
         assert snap["verification"]["verdict"] == "pass"
         assert snap["verification"]["score"] == 4
         types = [e["event"] for e in snap["events"]]
-        assert types[-3:] == ["verification_started", "verification_result", "run_finished"]
+        assert types[-3:] == ["verification/started", "verification/result", "turn/end"]
 
 
 def test_verify_invalid_criteria_is_400() -> None:
@@ -392,6 +392,42 @@ def test_verify_with_criteria_reaches_evaluator() -> None:
         assert snap["reason"] == "final_answer"
         assert snap["verifications"] == 2
         types = [e["event"] for e in snap["events"]]
-        assert "verification_feedback" in types
+        assert "verification/feedback" in types
         second_prompt = evaluator.requests[-1]["messages"][0].content
         assert "answers correctly" in second_prompt
+
+
+def test_hooks_file_rejects_run_and_is_reported(tmp_path) -> None:  # noqa: ANN001
+    hook = tmp_path / "reject.py"
+    hook.write_text(
+        "from harness.pipeline import reject\n\n"
+        "async def reject_all(call, next):\n"
+        "    return reject('not now')\n",
+        encoding="utf-8",
+    )
+    config = tmp_path / "hooks.toml"
+    config.write_text(
+        f'[[hooks]]\nphase = "pre_step"\npath = "{hook.as_posix()}:reject_all"\n',
+        encoding="utf-8",
+    )
+    cfg = Config(model="scripted", api_key="k")
+    app = create_app(cfg, model_factory=lambda _cfg: ScriptedModel([]), hooks_path=str(config))
+
+    with TestClient(app) as client:
+        assert client.get("/api/config").json()["hooks"] == {
+            "pre_step": 1,
+            "pre_execute": 0,
+            "post_execute": 0,
+        }
+        response = client.post("/api/runs", json={"task": "anything"})
+        assert response.status_code == 202
+        done = _wait_done(client, response.json()["run_id"])
+
+    assert done["status"] == "finished"
+    assert done["reason"] == "rejected"
+    assert done["error"] == "not now"
+
+
+def test_bad_hooks_path_fails_app_creation(tmp_path) -> None:  # noqa: ANN001
+    with pytest.raises(RuntimeError, match="hooks error"):
+        create_app(Config(model="scripted", api_key="k"), hooks_path=str(tmp_path / "nope.toml"))
